@@ -69,5 +69,6 @@ I read both pull requests; I did not run their code. Neither says it was reporte
 
 ## Not verified
 
-- Any GPU other than an RTX 4070 Laptop (sm_89, driver 620.85.02).
+- Any GPU other than an RTX 4070 Laptop (sm_89) and an RTX Spark N1X (sm_121), where
+  `scrub.cu` and the PTX files give the same results.
 - The full grid on releases other than 13.5.79.
