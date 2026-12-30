@@ -15,8 +15,7 @@ are not reported yet.
 |---|---|---|---|
 | [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
 | [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
-| [sign-of-zero](sign-of-zero/) | A select between 1.0 or -1.0 and -0.0 stores +0.0 | `-(c ? 1.0f : 0.0f)` gives +0.0, and dividing by it gives +inf | all 16 |
-| [sign-of-zero](sign-of-zero/) | `abs` is dropped from a value ptxas takes to be non-negative, so -0.0 stays -0.0 | `fabsf(c ? 2.0f : -0.0f)` gives -0.0 | all 16 |
+| [sign-of-zero](sign-of-zero/) | Two folds lose the sign of zero: a select between 1.0 or -1.0 and -0.0 stores +0.0, and `abs` is dropped from a value ptxas takes to be non-negative | `-(c ? 1.0f : 0.0f)` gives +0.0, and dividing by it gives +inf. `fabsf(c ? 2.0f : -0.0f)` gives -0.0 | all 16 |
 | [flush-to-zero](flush-to-zero/) | A `.ftz` compare is emitted without the flag, in at least three ways | with `--ftz=true` or `--use_fast_math`, a division guard returns NaN | all 16; one way only from 12.5.82 |
 | [nan-compare](nan-compare/) | An ordered compare is folded to true for NaN | `w = x*x; if (!(w >= 0.0f)) w = 0.0f;` lets NaN through | all 16 |
 | [clamp](clamp/) | `max(min(x, 1), 0)` becomes a saturating add | `fmaxf(fminf(NaN, 1.0f), 0.0f)` gives 0, should be 1 | all 16 |
