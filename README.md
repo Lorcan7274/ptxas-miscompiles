@@ -8,13 +8,15 @@ Tested on an RTX 4070 Laptop (sm_89, x86_64) with 16 ptxas releases from 12.0.14
 ptx-only were also run on an RTX Spark N1X (sm_121, aarch64). -O0 is correct unless a row
 says otherwise.
 
-Reported to NVIDIA: nan-compare (bug 7347323) and flush-to-zero (bug 7347327). The rest
+Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323) and flush-to-zero
+(bug 7347327). The rest
 are not reported yet.
 
 | folder | what goes wrong | C++ (default nvcc flags unless noted) | releases |
 |---|---|---|---|
 | [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
 | [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
+| [copysign](copysign/) | A select and a branch on `copysign.f32(...) == 0` read registers that nothing wrote. Close variants make ptxas crash | `z = __float_as_int(copysignf(x, y)) == 0`, used in a select and an `if`, takes the wrong arm | 12.2.91 to 13.5.79 |
 | [sign-of-zero](sign-of-zero/) | Two folds lose the sign of zero: a select between 1.0 or -1.0 and -0.0 stores +0.0, and `abs` is dropped from a value ptxas takes to be non-negative | `-(c ? 1.0f : 0.0f)` gives +0.0, and dividing by it gives +inf. `fabsf(c ? 2.0f : -0.0f)` gives -0.0 | all 16 |
 | [flush-to-zero](flush-to-zero/) | A `.ftz` compare is emitted without the flag, in at least three ways | with `--ftz=true` or `--use_fast_math`, a division guard returns NaN | all 16; one way only from 12.5.82 |
 | [nan-compare](nan-compare/) | An ordered compare is folded to true for NaN | `w = x*x; if (!(w >= 0.0f)) w = 0.0f;` lets NaN through | all 16 |
@@ -22,9 +24,6 @@ are not reported yet.
 | [constant-folding](constant-folding/) | Two constant expressions are folded to the wrong value | `__fsub_rn(__fadd_rn(16777218.0f, 1.0f), 1.0f)` gives 16777219, should be 16777220. With `--ftz=true`, `1.4e-45f * inf` gives inf, should be NaN | all 16; the first one is correct in 13.0.88 to 13.4.92 |
 | [overwritten-register](overwritten-register/) | An `and` or `xor` on the sign bit is folded into a later float instruction and reads its register after it was overwritten. sqrt(1.0) comes out as 0.5 | none found in six tries | 13.1.115 to 13.5.79 |
 | [ptx-only](ptx-only/) | Eleven PTX kernels I have not found C++ for. One rounds a conversion the wrong way, two are wrong at -O0 too | none found for the rounding one in nine tries; not tried for the rest | see the folder |
-
-One more bug, where SASS reads registers that nothing wrote, has its own repository:
-https://github.com/Lorcan7274/ptxas-copysign-unwritten-predicate
 
 ## Running the PTX files
 
