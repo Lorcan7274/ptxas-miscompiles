@@ -21,3 +21,28 @@ differences first seen in 13.4.59 -O1 (15 cases):
    in=[00000002] want=[0000000b] got=[0000000c]
    in=[00000003] want=[0000000b] got=[0000000c]
 
+== mul-or/mul-or.ptx  (entry k, in=1 out=1, 15 cases, sm_89, reference: 13.5.79 -O0)
+ptxas     -O0        -O1        -O2        -O3        
+12.0.140  ok         ok         ok         ok         
+12.1.105  ok         ok         ok         ok         
+12.2.91   ok         ok         ok         ok         
+12.2.140  ok         ok         ok         ok         
+12.3.107  ok         ok         ok         ok         
+12.4.131  ok         ok         ok         ok         
+12.5.82   ok         ok         ok         ok         
+12.6.85   ok         ok         ok         ok         
+12.8.93   ok         ok         ok         ok         
+12.9.86   ok         ok         ok         ok         
+13.0.88   ok         ok         ok         ok         
+13.1.115  ok         ok         ok         ok         
+13.2.86   ok         ok         ok         ok         
+13.3.73   ok         ok         ok         ok         
+13.4.92   ok         15         15         15         
+13.5.79   ok         15         15         15         
+driver JIT: 15    driver JIT at optimization level 0: ok
+differences first seen in 13.4.92 -O1 (15 cases):
+   in=[00000000] want=[0000000b] got=[0000000c]
+   in=[00000001] want=[0000000b] got=[0000000c]
+   in=[00000002] want=[0000000b] got=[0000000c]
+   in=[00000003] want=[0000000b] got=[0000000c]
+
