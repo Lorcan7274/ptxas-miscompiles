@@ -5,7 +5,7 @@
 //
 // The four conversions become one F2I.U32.TRUNC, which rounds toward zero. rintf and nearbyintf are lost
 // the same way. Plain (unsigned)ceilf(a) is correct, and so are int and the 64-bit types.
-// Every ptxas tried, 12.3.107 to 13.5.79.
+// Every ptxas tried, 12.0.140 to 13.5.79.
 #include <cmath>
 #include <cstdio>
 #include <cuda_runtime.h>
