@@ -3,14 +3,8 @@
 Wrong code from NVIDIA's `ptxas` at -O1 and above, which is what `nvcc` uses by default.
 One folder per bug: a README, small PTX files that show it, and C++ where I found some.
 
-Tested on an RTX 4070 Laptop (sm_89, x86_64) with 16 ptxas releases from 12.0.140 to
-13.5.79 and the driver's JIT compiler (driver 620.85.02). mul-or, cvt-round-trip and
-ptx-only were also run on an RTX Spark N1X (sm_121, aarch64). -O0 is correct unless a row
-says otherwise.
-
-Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323) and flush-to-zero
-(bug 7347327). The rest
-are not reported yet.
+Tested on an RTX Spark N1X (sm_121) and an RTX 4070 Laptop (sm_89) with ptxas 12.0.140 to
+13.5.79 and the driver's JIT. -O0 is correct unless a row says otherwise.
 
 | folder | what goes wrong | C++ (default nvcc flags unless noted) | releases |
 |---|---|---|---|
@@ -85,3 +79,8 @@ Two of the kernels in `ptx-only/` were found first by FuzzX and are already fixe
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Reported
+
+Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323) and flush-to-zero
+(bug 7347327).
