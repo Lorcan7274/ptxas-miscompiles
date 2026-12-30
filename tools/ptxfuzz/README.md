@@ -1,15 +1,19 @@
 # ptxfuzz: a fuzzer for miscompiles in NVIDIA ptxas
 
-Generates small PTX kernels in the style of LLVM's NVPTX backend, builds each with ptxas 13.5.79 and
-12.9.86 at -O0..-O3 (one in eight also through the driver JIT), runs every build on the GPU over a grid of
+Generates small PTX kernels in the style of LLVM's NVPTX backend, builds each with two ptxas releases
+at -O0..-O3 (one in eight also through the driver JIT), runs every build on the GPU over a grid of
 special values (zeros, subnormals, infinities, NaNs) and compares the results with an exact interpreter.
 A build that contradicts the interpreter is triaged: either it is a known bug (counted) or it is new
 (reduced to a few lines and written to `findings/`).
 
 ## What it needs
 
-An NVIDIA GPU with the driver's `libcuda.so`, Python 3, and ptxas 13.5.79 and 12.9.86 unpacked under
-`~/ptxas-versions/<version>/` (the layout `../ptxdiff.py` describes). It was only run on sm_89.
+An NVIDIA GPU with the driver's `libcuda.so`, Python 3, and ptxas: the one in PATH and any releases unpacked
+under `~/ptxas-versions/<version>/` (the layout `../ptxdiff.py` describes). The GPU's architecture and the
+releases are detected (`python3 ../platform_info.py` prints them): the newest release and the newest of an
+older major version are used, and kernels target the newest architecture both accept. `PTXFUZZ_ARCH`,
+`PTXFUZZ_NEW` and `PTXFUZZ_OLD` override that. It was run on sm_89 (13.5.79 and 12.9.86) and on sm_121
+(the same two, targeting sm_120).
 The `llvm` generator needs `opt` and `llc` with the NVPTX target in PATH, or in the folder named by `LLVM_BIN`.
 
 The bucket names carry numbers from our notes: 1 is `nan-compare/`, 3 is the copysign bug (NVIDIA bug 7342840,
@@ -121,4 +125,4 @@ with `--weights '{"copysign": 20, "loop": 0}'`. `--max-cases` (default 384) is t
   calls, `.sat`, `.approx`, `div.full`, `mul.hi`, `mad`, `bfe`/`bfi`, `lop3`, `prmt`, carry instructions.
 - One thread per launch; inputs come from ptxdiff's fixed sets (32 float patterns), not random bit patterns.
 - Registers are untyped `.b32` as LLVM writes them; nvcc-style typed `.f32` registers are not generated.
-- sm_89 only.
+- For ordinary C++ on ordinary inputs, see `../cxxfuzz`.

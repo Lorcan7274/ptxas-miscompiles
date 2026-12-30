@@ -6,7 +6,7 @@ usage:
   ptxfuzz.py --replay FILE.ptx        judge one kernel: every build against the interpreter
   ptxfuzz.py --triage FILE.ptx        classify and reduce one kernel, print the result
 
-Each kernel is built by ptxas 13.5.79 and 12.9.86 at -O0..-O3 (one in eight also through the driver
+Each kernel is built by the newest and an older ptxas on this machine at -O0..-O3 (one in eight also through the driver
 JIT), run on the GPU over a grid of special values and compared with an exact interpreter (ptxsem.py).
 A build that contradicts the interpreter is triaged (triage.py): known bug, or NEW and reduced.
 Output in DIR (default: this folder): log.csv (every kernel), STATUS.md, findings/<bucket>/.
@@ -137,7 +137,7 @@ class Fuzzer:
                 d = os.path.join(self.out, "findings", kind)
                 if not os.path.exists(os.path.join(d, "repro.ptx")):
                     open(os.path.join(d, "repro.ptx"), "w").write(kmin.text())
-                    open(os.path.join(d, "cmd.txt"), "w").write(f"{O.P.RELEASES[O.NEW]} -arch=sm_89 -O3 {os.path.join(d, 'repro.ptx')} -o /dev/null\n")
+                    open(os.path.join(d, "cmd.txt"), "w").write(f"{O.P.RELEASES[O.NEW]} -arch={O.ARCH} -O3 {os.path.join(d, 'repro.ptx')} -o /dev/null\n")
             return self.record(r, "ptxas-failed", kind, wrong=" ".join(O.name(c) for c in bad), detail=str(sorted(set(bad.values()))))
         if r["exp"] is None:
             # not modelled: plain differential test against -O0, NaN payloads ignored
@@ -261,9 +261,9 @@ class Fuzzer:
         kmin = kmin.copy(); kmin.comments = lines + kmin.comments
         open(os.path.join(d, "repro.ptx"), "w").write(kmin.text())
         self.beat("saving"); pd = os.path.join(os.path.dirname(HERE), "ptxdiff.py")
-        cmd = f"python3 {pd} {os.path.join(d, 'repro.ptx')} --all --show 6"
+        cmd = f"python3 {pd} {os.path.join(d, 'repro.ptx')} --all --show 6 --arch {O.ARCH}"
         open(os.path.join(d, "cmd.txt"), "w").write(cmd + "\n# interpreter verdict for every build:\npython3 " + os.path.join(HERE, "ptxfuzz.py") + " --replay " + os.path.join(d, "repro.ptx") + "\n")
-        try: p = subprocess.run(["python3", pd, os.path.join(d, "repro.ptx"), "--show", "6"], capture_output=True, text=True, timeout=90).stdout
+        try: p = subprocess.run(["python3", pd, os.path.join(d, "repro.ptx"), "--show", "6", "--arch", O.ARCH], capture_output=True, text=True, timeout=90).stdout
         except Exception as x: p = f"(ptxdiff failed: {x})"
         open(os.path.join(d, "table.txt"), "w").write("\n".join(table) + "\n\nptxdiff.py (reference = ptxas -O0, so a bug present at -O0 shows as ok here):\n" + p)
         ktext = kmin.text()

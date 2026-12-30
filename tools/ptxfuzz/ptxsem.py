@@ -15,7 +15,25 @@ the interpreter says ANY. UNK words are never compared.
 import math, re, struct
 from fractions import Fraction
 
+import os, sys
 ANY, UNK = -1, -2
+
+
+def _platform():
+    """Target and ptxas releases for this machine, detected once and passed to worker processes in the environment."""
+    e = os.environ
+    if not all(k in e for k in ("PTXFUZZ_ARCH", "PTXFUZZ_PTXVERSION", "PTXFUZZ_NEW", "PTXFUZZ_OLD")):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import platform_info
+        d = platform_info.detect(); new, old = d["new"], d["old"] or d["new"]
+        # one .target line serves both releases: use the architecture the less capable one accepts
+        arch, ver = min(d["arch_of"][new], d["arch_of"][old], key=lambda av: int(av[0][3:]))
+        e.update(PTXFUZZ_ARCH=arch, PTXFUZZ_PTXVERSION=ver, PTXFUZZ_NEW=new, PTXFUZZ_OLD=old,
+                 PTXFUZZ_NEW_PATH=d["releases"][new], PTXFUZZ_OLD_PATH=d["releases"][old])
+    return e["PTXFUZZ_ARCH"], e["PTXFUZZ_PTXVERSION"]
+
+
+ARCH, VERSION = _platform()                                         # target of every generated kernel
 M32, SIGN, MARK = 0xFFFFFFFF, 0x80000000, 0xA5A5A5A5
 QNAN = 0x7FFFFFFF
 
@@ -92,7 +110,7 @@ class Kernel:
     def text(self):
         decl = {}
         for name, ty in self.regs.items(): decl.setdefault(ty, []).append(name)
-        out = list(self.comments) + [".version 7.8", ".target sm_89", ".address_size 64", "",
+        out = list(self.comments) + [f".version {VERSION}", f".target {ARCH}", ".address_size 64", "",
                f"// words: in={self.nin} out={self.nout}", f"// values: {self.values}",
                f".visible .entry {self.entry}(.param .u64 {self.params[0]}, .param .u64 {self.params[1]})", "{"]
         for ty, names in decl.items():

@@ -5,8 +5,10 @@ sys.path.insert(0, os.path.dirname(HERE))
 import ptxdiff as P
 import ptxsem as S
 
-NEW, OLD = "13.5.79", "12.9.86"
-CONFIGS = [(NEW, 0), (NEW, 1), (NEW, 2), (NEW, 3), (OLD, 0), (OLD, 1), (OLD, 2), (OLD, 3)]
+NEW, OLD, ARCH = os.environ["PTXFUZZ_NEW"], os.environ["PTXFUZZ_OLD"], S.ARCH        # set by ptxsem for this machine
+for _v, _k in ((NEW, "PTXFUZZ_NEW_PATH"), (OLD, "PTXFUZZ_OLD_PATH")):
+    if _k in os.environ: P.RELEASES[_v] = os.environ[_k]
+CONFIGS = list(dict.fromkeys([(NEW, 0), (NEW, 1), (NEW, 2), (NEW, 3), (OLD, 0), (OLD, 1), (OLD, 2), (OLD, 3)]))
 MAX_CASES = 384
 name = lambda cfg: f"{cfg[0]} -O{cfg[1]}" if cfg[1] != "" else cfg[0]
 
@@ -23,7 +25,7 @@ TIMEOUT = 20
 def assemble(ptxas, text, level, out):
     """Like ptxdiff.assemble, with a short timeout: ptxas itself can hang on some inputs."""
     src = out + ".ptx"; open(src, "w").write(text)
-    try: r = subprocess.run([ptxas, "-arch=sm_89", f"-O{level}", src, "-o", out], capture_output=True, text=True, timeout=TIMEOUT)
+    try: r = subprocess.run([ptxas, f"-arch={ARCH}", f"-O{level}", src, "-o", out], capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired: return "TIMEOUT", ""
     if r.returncode == 0: return "ok", ""
     if r.returncode < 0: return f"CRASH({-r.returncode})", ""
@@ -73,7 +75,7 @@ def run_builds(gpu, k, text, cases, builds, jit=False, runs=2):
         if st != "ok": res[cfg] = st
         else: go(cfg, image)
     if jit:
-        img = P.retarget(text, "sm_89").encode() + b"\0"
+        img = P.retarget(text, ARCH).encode() + b"\0"
         go(("JIT", ""), img); go(("JIT-O0", ""), img, True)
     return res, unstable
 
