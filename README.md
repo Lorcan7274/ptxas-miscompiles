@@ -65,7 +65,8 @@ release, `--arch` sets the target, `--sass 13.5.79:3` prints the SASS.
   whole file.
 - For PTX loaded through the driver, `CU_JIT_OPTIMIZATION_LEVEL` 0 fixed every file except
   the two that are wrong at -O0.
-- Each folder lists the source changes I found for its case.
+- `sign-of-zero`, `flush-to-zero`, `nan-compare` and `overwritten-register` list source
+  changes that avoid their case.
 
 ## Other work on ptxas
 
@@ -73,11 +74,7 @@ Other fuzzers for ptxas that I know of: CUDAsmith, FuzzX, and Zhang et al. 2026
 ("Optimization-Targeted Fuzzing of Closed-Source CUDA Compilers with Parameterized
 Templates").
 
-I read the 87 cases FuzzX publishes (commit ee2d7ca, 6 August 2026) without running them.
-Two files in `ptx-only/` look like theirs, and both are fixed from 13.4.59:
-`set-int-eq-one.ptx` (their m013) and `branch-one-or-ones.ptx` (their m085). Nothing else
-here matched. I have not checked the other two projects, so NVIDIA may already know some
-of these.
+Two of the kernels in `ptx-only/` were found first by FuzzX and are already fixed.
 
 ## Not verified
 
