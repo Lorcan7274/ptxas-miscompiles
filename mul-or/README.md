@@ -1,6 +1,6 @@
 # Multiply, then or
 
-Not yet reported to NVIDIA.
+Reported to NVIDIA as bug 7367723 (2026-12-30).
 
 ```cpp
 out = ((x | 3u) * (y | 3u)) | 3u;   // x = y = 0: 12, should be 11

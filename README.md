@@ -82,5 +82,5 @@ MIT. See [LICENSE](LICENSE).
 
 ## Reported
 
-Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323) and flush-to-zero
-(bug 7347327).
+Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323), flush-to-zero
+(bug 7347327) and mul-or (bug 7367723).
