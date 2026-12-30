@@ -1,4 +1,4 @@
-== found-by-fuzzer/abs-phi-icmp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/abs-phi-icmp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         5          5          5          
 12.1.105  ok         5          5          5          
@@ -20,7 +20,7 @@ driver JIT: 5    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (5 cases):
    in=[80000000 00000001] want=[00000001] got=[00000000]
    in=[80000000 00000002] want=[00000001] got=[00000000]
-== found-by-fuzzer/branch-one-or-ones.ptx  (entry k, in=1 out=1, 6 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/branch-one-or-ones.ptx  (entry k, in=1 out=1, 6 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         5          5          5          
 12.1.105  ok         5          5          5          
@@ -42,7 +42,7 @@ driver JIT: ok    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (5 cases):
    in=[00000001] want=[3f800000] got=[ffffffff]
    in=[00000002] want=[3f800000] got=[ffffffff]
-== found-by-fuzzer/cvt-rzi-rounding.ptx  (entry k, in=2 out=1, 1024 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/cvt-rzi-rounding.ptx  (entry k, in=2 out=1, 1024 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         12         12         12         
 12.1.105  ok         12         12         12         
@@ -64,7 +64,7 @@ driver JIT: 12    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (12 cases):
    in=[00800000 ff7fffff] want=[00000003] got=[00000004]
    in=[80800000 7f7fffff] want=[00000003] got=[00000004]
-== found-by-fuzzer/neg-phi-icmp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/neg-phi-icmp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         25         25         25         
 12.1.105  ok         25         25         25         
@@ -86,7 +86,7 @@ driver JIT: 25    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (25 cases):
    in=[00000000 00000001] want=[00000001] got=[00000000]
    in=[00000000 00000002] want=[00000001] got=[00000000]
-== found-by-fuzzer/predset.ptx  (entry k, in=3 out=1, 2000 cases, sm_89, reference: found-by-fuzzer/predset-ref.ptx built by 13.5.79 -O0)
+== ptx-only/predset.ptx  (entry k, in=3 out=1, 2000 cases, sm_89, reference: ptx-only/predset-ref.ptx built by 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  349        349        349        349        
 12.1.105  349        349        349        349        
@@ -108,7 +108,7 @@ driver JIT: 349    driver JIT at optimization level 0: 349
 differences first seen in 12.0.140 -O0 (349 cases):
    in=[80000001 80000001 00000000] want=[80000001] got=[4f000000]
    in=[007fffff 007fffff 00000000] want=[007fffff] got=[4afffffe]
-== found-by-fuzzer/predtestp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: found-by-fuzzer/predtestp-ref.ptx built by 13.5.79 -O0)
+== ptx-only/predtestp.ptx  (entry k, in=2 out=1, 192 cases, sm_89, reference: ptx-only/predtestp-ref.ptx built by 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  18         18         18         18         
 12.1.105  18         18         18         18         
@@ -130,7 +130,7 @@ driver JIT: 18    driver JIT at optimization level 0: 18
 differences first seen in 12.0.140 -O0 (18 cases):
    in=[00000000 00000000] want=[00000000] got=[00000001]
    in=[80000000 00000000] want=[00000000] got=[00000001]
-== found-by-fuzzer/selb32-fcmp.ptx  (entry k, in=2 out=1, 1024 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/selb32-fcmp.ptx  (entry k, in=2 out=1, 1024 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         992        992        992        
 12.1.105  ok         992        992        992        
@@ -152,7 +152,7 @@ driver JIT: 992    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (992 cases):
    in=[00000000 00000000] want=[00000001] got=[00000000]
    in=[00000000 80000000] want=[00000001] got=[00000000]
-== found-by-fuzzer/selb32-floor-fuzz.ptx  (entry k, in=4 out=2, 2000 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/selb32-floor-fuzz.ptx  (entry k, in=4 out=2, 2000 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         1684       1684       1684       
 12.1.105  ok         1684       1684       1684       
@@ -174,7 +174,7 @@ driver JIT: 1684    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (1684 cases):
    in=[00000000 00000000 00000000 00000000] want=[00000000 00000000] got=[3f800000 00000000]
    in=[80000000 80000000 80000000 80000000] want=[00000000 00000001] got=[3f800000 00000001]
-== found-by-fuzzer/set-float-as-int.ptx  (entry k, in=1 out=1, 32 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/set-float-as-int.ptx  (entry k, in=1 out=1, 32 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         20         20         20         
 12.1.105  ok         20         20         20         
@@ -196,7 +196,7 @@ driver JIT: 20    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (20 cases):
    in=[00000000] want=[b0810204] got=[bf800000]
    in=[80000000] want=[b0810204] got=[bf800000]
-== found-by-fuzzer/set-int-as-float.ptx  (entry k, in=1 out=1, 15 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/set-int-as-float.ptx  (entry k, in=1 out=1, 15 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         1          1          1          
 12.1.105  ok         1          1          1          
@@ -217,7 +217,7 @@ ptxas     -O0        -O1        -O2        -O3
 driver JIT: 1    driver JIT at optimization level 0: ok
 differences first seen in 12.0.140 -O1 (1 cases):
    in=[00000000] want=[3f800000] got=[00000000]
-== found-by-fuzzer/set-int-eq-one.ptx  (entry k, in=1 out=1, 15 cases, sm_89, reference: 13.5.79 -O0)
+== ptx-only/set-int-eq-one.ptx  (entry k, in=1 out=1, 15 cases, sm_89, reference: 13.5.79 -O0)
 ptxas     -O0        -O1        -O2        -O3        
 12.0.140  ok         12         12         12         
 12.1.105  ok         12         12         12         

@@ -18,7 +18,7 @@ The `llvm` generator needs `opt` and `llc` with the NVPTX target in PATH, or in 
 
 The bucket names carry numbers from our notes: 1 is `nan-compare/`, 3 is the copysign bug (NVIDIA bug 7342840,
 in its own repository), 4 is `flush-to-zero/`, 5 and 6 are `sign-of-zero/`, 7 and 8 are the two predicated
-kernels in `found-by-fuzzer/`.
+kernels in `ptx-only/`.
 
 ## Run it
 

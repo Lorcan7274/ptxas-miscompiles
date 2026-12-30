@@ -3,15 +3,18 @@
 Wrong code from NVIDIA's `ptxas` at -O1 and above, which is what `nvcc` uses by default.
 One folder per bug: a README, small PTX files that show it, and C++ where I found some.
 
-Tested on one GPU, an RTX 4070 Laptop (sm_89, driver 620.85.02), with 16 ptxas releases
-from 12.0.140 to 13.5.79 and the driver's JIT compiler. -O0 is correct unless a row says
-otherwise.
+Tested on an RTX 4070 Laptop (sm_89, x86_64) with 16 ptxas releases from 12.0.140 to
+13.5.79 and the driver's JIT compiler (driver 620.85.02). mul-or, cvt-round-trip and
+ptx-only were also run on an RTX Spark N1X (sm_121, aarch64). -O0 is correct unless a row
+says otherwise.
 
 Reported to NVIDIA: nan-compare (bug 7347323) and flush-to-zero (bug 7347327). The rest
 are not reported yet.
 
 | folder | what goes wrong | C++ (default nvcc flags unless noted) | releases |
 |---|---|---|---|
+| [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
+| [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
 | [sign-of-zero](sign-of-zero/) | A select between 1.0 or -1.0 and -0.0 stores +0.0 | `-(c ? 1.0f : 0.0f)` gives +0.0, and dividing by it gives +inf | all 16 |
 | [sign-of-zero](sign-of-zero/) | `abs` is dropped from a value ptxas takes to be non-negative, so -0.0 stays -0.0 | `fabsf(c ? 2.0f : -0.0f)` gives -0.0 | all 16 |
 | [flush-to-zero](flush-to-zero/) | A `.ftz` compare is emitted without the flag, in at least three ways | with `--ftz=true` or `--use_fast_math`, a division guard returns NaN | all 16; one way only from 12.5.82 |
@@ -19,7 +22,7 @@ are not reported yet.
 | [clamp](clamp/) | `max(min(x, 1), 0)` becomes a saturating add | `fmaxf(fminf(NaN, 1.0f), 0.0f)` gives 0, should be 1 | all 16 |
 | [constant-folding](constant-folding/) | Two constant expressions are folded to the wrong value | `__fsub_rn(__fadd_rn(16777218.0f, 1.0f), 1.0f)` gives 16777219, should be 16777220. With `--ftz=true`, `1.4e-45f * inf` gives inf, should be NaN | all 16; the first one is correct in 13.0.88 to 13.4.92 |
 | [overwritten-register](overwritten-register/) | An `and` or `xor` on the sign bit is folded into a later float instruction and reads its register after it was overwritten. sqrt(1.0) comes out as 0.5 | none found in six tries | 13.1.115 to 13.5.79 |
-| [found-by-fuzzer](found-by-fuzzer/) | Eleven kernels from a random PTX generator. One rounds a conversion the wrong way, two are wrong at -O0 too | none found for the rounding one in nine tries; not tried for the rest | see the folder |
+| [ptx-only](ptx-only/) | Eleven PTX kernels I have not found C++ for. One rounds a conversion the wrong way, two are wrong at -O0 too | none found for the rounding one in nine tries; not tried for the rest | see the folder |
 
 One more bug, where SASS reads registers that nothing wrote, has its own repository:
 https://github.com/Lorcan7274/ptxas-copysign-unwritten-predicate
@@ -49,8 +52,9 @@ release, `--arch` sets the target, `--sass 13.5.79:3` prints the SASS.
 
 - `tools/run-all.sh FOLDER` runs every file in a folder. Its output is that folder's
   `results.txt`.
-- [tools/ptxfuzz](tools/ptxfuzz/) is the fuzzer behind `found-by-fuzzer/` and
-  `overwritten-register/`. It has its own README.
+- [tools/ptxfuzz](tools/ptxfuzz/) is the fuzzer behind `ptx-only/` and
+  `overwritten-register/`, and [tools/cxxfuzz](tools/cxxfuzz/) the one behind `mul-or/` and
+  `cvt-round-trip/`. Each has its own README.
 - `tools/sasscheck.py` reports SASS that reads a register nothing wrote.
 
 `sign-of-zero` and `flush-to-zero` were written first and have their own scripts and a
@@ -71,14 +75,14 @@ Other fuzzers for ptxas that I know of: CUDAsmith, FuzzX, and Zhang et al. 2026
 Templates").
 
 I read the 87 cases FuzzX publishes (commit ee2d7ca, 6 August 2026) without running them.
-Two files in `found-by-fuzzer/` look like theirs, and both are fixed from 13.4.92:
+Two files in `ptx-only/` look like theirs, and both are fixed from 13.4.59:
 `set-int-eq-one.ptx` (their m013) and `branch-one-or-ones.ptx` (their m085). Nothing else
 here matched. I have not checked the other two projects, so NVIDIA may already know some
 of these.
 
 ## Not verified
 
-- Any GPU other than sm_89. Where a folder mentions other architectures, that comes from
+- Any GPU other than the two above. Where a folder mentions other architectures, that comes from
   reading SASS.
 - ptxas releases older than 12.0.140, and 12.7.
 - nvcc front ends other than 13.5.79.
