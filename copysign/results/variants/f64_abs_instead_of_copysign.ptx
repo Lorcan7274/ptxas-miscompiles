@@ -1,0 +1,23 @@
+.version 8.7
+.target sm_89
+.address_size 64
+.visible .entry k(.param .u64 in, .param .u64 out)
+{
+	.reg .pred %p<4>;
+	.reg .b32 %r<12>;
+	.reg .f32 %f<4>;
+	.reg .b64 %rd<8>;
+	.reg .b64 %d<8>;
+	ld.param.u64 %rd1, [in];
+	ld.param.u64 %rd2, [out];
+	ld.global.b64 %d1, [%rd1];
+	ld.global.b64 %d2, [%rd1+8];
+	abs.f64 %d3, %d2;
+	setp.eq.b64 %p1, %d3, 0;
+	selp.f64 %d4, 0d7FF0000000000000, %d3, %p1;
+	@%p1 bra DONE;
+	add.s64 %d4, %d4, 1;
+DONE:
+	st.global.b64 [%rd2], %d4;
+	ret;
+}

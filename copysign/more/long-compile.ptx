@@ -1,0 +1,24 @@
+.version 7.8
+.target sm_89
+.address_size 64
+// words: in=4 out=4
+// values: floats
+.visible .entry k(.param .u64 in, .param .u64 out)
+{
+	.reg .pred %p<4>;
+	.reg .b32 %r<12>;
+	.reg .b64 %rd<3>;
+	ld.param.u64 %rd1, [in];
+	ld.param.u64 %rd2, [out];
+	ld.global.b32 %r1, [%rd1];
+	ld.global.b32 %r2, [%rd1+4];
+	copysign.f32 %r5, %r2, %r1;
+	setp.eq.s32 %p2, %r5, 0;
+	selp.b32 %r3, %r5, %r1, %p2;
+	@%p2 bra L1;
+	add.s32 %r3, %r3, 1;
+L1:
+	st.global.b32 [%rd2], %r3;
+	st.global.b32 [%rd2+8], %r5;
+	ret;
+}

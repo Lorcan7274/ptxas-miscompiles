@@ -1,0 +1,27 @@
+.version 7.8
+.target sm_89
+.address_size 64
+
+// ptxgen family=near seed=97
+// words: in=4 out=4
+// values: floats
+.visible .entry k(.param .u64 in, .param .u64 out)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<7>;
+	.reg .f32 %f<1>;
+	.reg .b64 %rd<3>;
+	.reg .b64 %fd<1>;
+	ld.param.u64 %rd1, [in];
+	ld.param.u64 %rd2, [out];
+	ld.global.b32 %r2, [%rd1+4];
+	ld.global.u32 %r3, [%rd1+8];
+	mov.b32 %r5, %r2;
+	copysign.f32 %r6, %r3, %r2;
+	setp.eq.u32 %p1, %r6, 0;
+	@%p1 bra L1;
+	xor.b32 %r5, %r5, 1;
+L1:
+L2:
+	st.global.b32 [%rd2+0], %r5;
+}

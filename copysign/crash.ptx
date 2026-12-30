@@ -1,0 +1,25 @@
+.version 8.7
+.target sm_89
+.address_size 64
+
+// ptxas -O1 (only -O1) crashes with SIGSEGV on this kernel, 12.2 to 13.5.
+// Same pattern as repro.ptx, with the two values taken from %tid.x and %ntid.x
+// instead of loads. At -O2, -O3 and in the driver JIT it compiles, and the result
+// is wrong: with one thread, out[0] should be 0x00000002 (-O0 gives that).
+.visible .entry k(.param .u64 in, .param .u64 out)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rd<3>;
+	ld.param.u64 %rd2, [out];
+	mov.u32 %r1, %tid.x;
+	mov.u32 %r2, %ntid.x;
+	copysign.f32 %r3, %r1, %r2;
+	setp.eq.b32 %p1, %r3, 0;
+	selp.f32 %r4, 0f7F800000, %r3, %p1;
+	@%p1 bra DONE;
+	add.s32 %r4, %r4, 1;
+DONE:
+	st.global.b32 [%rd2], %r4;
+	ret;
+}
