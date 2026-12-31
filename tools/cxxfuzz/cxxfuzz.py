@@ -511,8 +511,8 @@ def _hide_approx(op, a, defs, ind, n):
 def _hide_const_arg(op, a, defs, ind, n):
     # const-fold (constant-folding/ in this repository): float arithmetic on constants is folded with a different rounding at -O1 and above.
     # Reached when a call with constant arguments is inlined; the same xor makes the argument a run-time value.
-    if op != "st.param.f32" or len(a) != 2 or not a[1].startswith("0f"): return None
-    return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.f32 %kfa{2 * n}, {a[1]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};", f"{ind}st.param.f32 {a[0]}, %kfa{2 * n};"]
+    if op not in ("st.param.f32", "st.param.b32") or len(a) != 2 or not re.fullmatch(r"0f[0-9A-Fa-f]{8}|-?\d+", a[1]): return None
+    return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.b32 %kfa{2 * n}, {a[1]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n};"]
 
 
 BROAD = ("mul-bits", "cvt-round-trip")       # rules that rewrite every multiply or conversion
@@ -521,7 +521,7 @@ BROAD = ("mul-bits", "cvt-round-trip")       # rules that rewrite every multiply
 MUL_SINCE = (13, 4, 59)
 KNOWN = [("mul-or", _hide_mul_or, MUL_SINCE), ("mul-and", _hide_mul_and, MUL_SINCE), ("mul-bits", _hide_mul_bits, MUL_SINCE),
          ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None),
-         ("approx-fold", _hide_approx, None)]
+         ("approx-fold", _hide_approx, None), ("const-fold", _hide_const_arg, None)]
 
 
 def drop_undefined(bad, flags):
