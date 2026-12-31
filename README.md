@@ -8,6 +8,7 @@ Tested on an RTX Spark N1X (sm_121) and an RTX 4070 Laptop (sm_89) with ptxas 12
 
 | folder | what goes wrong | C++ (default nvcc flags unless noted) | releases |
 |---|---|---|---|
+| [same-address-product](same-address-product/) | Two float reads of one address with a store between them are taken to be equal, so their product is treated as a square | `x = p[t]; q[t] = v; y = p[t];` with `p == q`: `x * y < 0` is always false and `fabsf(x * y)` can be negative | 12.8.93 to 13.5.79, older not run |
 | [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
 | [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
 | [copysign](copysign/) | A select and a branch on `copysign.f32(...) == 0` read registers that nothing wrote. Close variants make ptxas crash | `z = __float_as_int(copysignf(x, y)) == 0`, used in a select and an `if`, takes the wrong arm | 12.2.91 to 13.5.79 |
@@ -83,4 +84,4 @@ MIT. See [LICENSE](LICENSE).
 ## Reported
 
 Reported to NVIDIA: copysign (bug 7342840), nan-compare (bug 7347323), flush-to-zero
-(bug 7347327) and mul-or (bug 7367723).
+(bug 7347327), mul-or (bug 7367723) and same-address-product (bug 7368458).
