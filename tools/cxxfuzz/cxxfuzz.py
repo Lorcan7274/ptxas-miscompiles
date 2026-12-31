@@ -41,6 +41,7 @@ EXAMPLES = 5                    # sources kept per bucket
 # other front ends (NVRTC, Numba, CUDA.jl) hand ptxas code that is less cleaned up than nvcc's default.
 FRONTENDS = [((), 8), (("-arch=sm_89",), 3), (("-arch=sm_75",), 2), (("-Xcicc", "-O2"), 2), (("-Xcicc", "-O1"), 2), (("-Xcicc", "-O0"), 3),
              (("clang", "-O2"), 4), (("clang", "-O1"), 1)]          # "clang" first: Clang writes the PTX instead of nvcc; left out when there is no clang
+MAX_PTX = 3 << 20                  # a module unrolled past this is skipped: ptxas needs minutes and gigabytes for it
 NVCC_TIMEOUT = 45               # seconds for one module; nvcc normally needs under one
 REDUCE_SPECIAL = 30             # "special" hits reduced per session; later ones are only counted
 LOG_COLS = ["utc", "elapsed_s", "seed", "module", "kernel", "verdict", "bucket", "bad_cases", "wrong_builds", "detail"]
@@ -135,6 +136,7 @@ def assemble(ptx, cfg, tmp, timeout=60):
 def build(src, tmp, configs=None, extra=()):
     ptx, err = nvcc_ptx(src, tmp, extra)
     if ptx is None: return {"ptx": None, "err": err, "cubins": {}, "status": {}}
+    if len(ptx) > MAX_PTX: return {"ptx": None, "err": f"PTX too large ({len(ptx) >> 20} MB)", "cubins": {}, "status": {}}
     res = {c: assemble(ptx, c, tmp) for c in (configs or platform()["configs"])}
     return {"ptx": ptx, "err": "", "cubins": {c: b for c, (s, b) in res.items() if b}, "status": {c: s for c, (s, b) in res.items()}}
 
@@ -360,7 +362,7 @@ def _rewrite(ptx, rule):
             if new: n += 1; res += new
             else: res.append(l)
         part = "\n".join(res)
-        if part != "\n".join(lines): part = part.replace("\n{\n", f"\n{{\n\t.reg .b32 %kfa<{2 * n + 2}>; .reg .b64 %kfb<{2 * n + 2}>; .reg .f32 %kfc<{n + 1}>;\n", 1)
+        if part != "\n".join(lines): part = part.replace("\n{\n", f"\n{{\n\t.reg .b32 %kfa<{2 * n + 2}>; .reg .b64 %kfb<{2 * n + 2}>; .reg .f32 %kfc<{n + 1}>; .reg .b16 %kfs<{n + 1}>;\n", 1)
         out.append(part)
     return "".join(out)
 
@@ -476,18 +478,28 @@ def _hide_unpack(op, a, defs, ind, n):
 
 def _hide_unpack16(op, a, defs, ind, n):
     # narrow-load-unpack: mov.b32 {lo, hi} of a register filled by an 8- or 16-bit load gives the low half as the high half.
-    if op in ("bfe.s32", "bfe.u32") and len(a) == 4 and a[2].isdigit() and a[3].isdigit() and defs.get(a[1]) and all(re.fullmatch(r"ld\..*\.[su](8|16)", x) for x in defs[a[1]]):
+    if op in ("bfe.s32", "bfe.u32") and len(a) == 4 and a[2].isdigit() and a[3].isdigit() and defs.get(a[1]) and any(re.fullmatch(r"ld\..*\.[sub](8|16)", x) for x in defs[a[1]]):
         pos, ln = int(a[2]), int(a[3])      # the same after a bit-field extract: done with two shifts
         if 0 < ln and pos + ln <= 32: return [f"{ind}shl.b32 %kfa{2 * n}, {a[1]}, {32 - pos - ln};", f"{ind}shr.{op[4]}32 {a[0]}, %kfa{2 * n}, {32 - ln};"]
+    if op in ("shr.u32", "shr.s32") and len(a) == 3 and a[2].isdigit() and int(a[2]) >= 8 and defs.get(a[1]) and any(re.fullmatch(r"ld\..*\.[sub](8|16)", x) for x in defs[a[1]]):
+        # the same with a plain shift, when the register is a narrow load on one path only
+        return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}xor.b32 %kfa{2 * n}, {a[1]}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n}, {a[2]};"]
+    if op in ("shr.u16", "shr.s16") and len(a) == 3:
+        # and in 16-bit registers: a byte load, cvt.s16.s8, then shr.u16 loses the sign-extended upper byte
+        return [f"{ind}mov.u32 %kfa{2 * n}, %tid.y;", f"{ind}cvt.u16.u32 %kfs{n}, %kfa{2 * n};", f"{ind}xor.b16 %kfs{n}, {a[1]}, %kfs{n};", f"{ind}{op} {a[0]}, %kfs{n}, {a[2]};"]
     if op != "mov.b32" or len(a) != 3 or not a[0].startswith("{"): return None
     lo, hi, src = a[0].strip("{ "), a[1].strip("} "), a[2]; out = []
     if lo != "_": out.append(f"{ind}cvt.u16.u32 {lo}, {src};")
-    if hi != "_": out += [f"{ind}shr.u32 %kfa{2 * n}, {src}, 16;", f"{ind}cvt.u16.u32 {hi}, %kfa{2 * n};"]
+    # the xor with %tid.y (0 here, unknown to ptxas) is needed: a plain shr of the loaded register is wrong the same way
+    if hi != "_": out += [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}xor.b32 %kfa{2 * n}, {src}, %kfa{2 * n + 1};", f"{ind}shr.u32 %kfa{2 * n}, %kfa{2 * n}, 16;", f"{ind}cvt.u16.u32 {hi}, %kfa{2 * n};"]
     return out
 
 
 def _hide_shl32_or(op, a, defs, ind, n):
     # shl32-or: w = (w << 32) | y on one side of a branch, then w >> 32, gives y. An add in place of the or is correct.
+    if op == "mov.b64" and len(a) == 3 and a[1].startswith("{"):      # the same written as a pack {lo, hi}
+        lo, hi = a[1].strip("{ "), a[2].strip("} ")
+        return [f"{ind}cvt.u64.u32 %kfb{2 * n}, {hi};", f"{ind}shl.b64 %kfb{2 * n}, %kfb{2 * n}, 32;", f"{ind}cvt.u64.u32 %kfb{2 * n + 1}, {lo};", f"{ind}add.s64 {a[0]}, %kfb{2 * n}, %kfb{2 * n + 1};"]
     if op != "or.b64" or len(a) != 3 or not any(defs.get(x) and all(d == "shl.b64" for d in defs[x]) for x in a[1:]): return None
     return [f"{ind}add.s64 {a[0]}, {a[1]}, {a[2]};"]
 
@@ -495,7 +507,10 @@ def _hide_shl32_or(op, a, defs, ind, n):
 def _hide_call_square(op, a, defs, ind, n):
     # call-twice-product: the product of two loaded floats (two call results, or two loads of one address with a store between)
     # is treated as a square (never negative) in a default build. A multiply with a rounding mode is not.
-    if op not in ("mul.f32", "mul.f64") or len(a) != 3 or a[1] == a[2] or not all(defs.get(x) and all(d.startswith("ld.") for d in defs[x]) for x in a[1:]): return None
+    # Clang keeps the first value in a register (stored, another store, then loaded again), so one operand loaded from local memory is enough.
+    if op not in ("mul.f32", "mul.f64") or len(a) != 3 or a[1] == a[2]: return None
+    ld = lambda x, pre: bool(defs.get(x)) and all(d.startswith(pre) for d in defs[x])
+    if not (ld(a[1], "ld.") and ld(a[2], "ld.")) and not (ld(a[1], "ld.local") or ld(a[2], "ld.local")): return None
     return [f"{ind}mul.rn.{op[4:]} {a[0]}, {a[1]}, {a[2]};"]
 
 
@@ -508,19 +523,38 @@ def _hide_approx(op, a, defs, ind, n):
     return out + [f"{ind}mov.f32 %kfc{n}, {a[2]};", f"{ind}xor.b32 %kfc{n}, %kfc{n}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n}, %kfc{n};"]
 
 
+def _hide_bfe_s8(op, a, defs, ind, n):
+    # bfe-s8-unsigned: bfe.s32 of an 8-bit field and then an unsigned conversion (cvt.rn.f32.u32, cvt.u64.u32) is treated as signed.
+    # Clang writes this for (unsigned)(signed char)(x >> 8); nvcc does not. Two shifts are correct.
+    if op != "bfe.s32" or len(a) != 4 or not (a[2].isdigit() and a[3].isdigit()) or int(a[3]) != 8 or int(a[2]) > 24: return None
+    return [f"{ind}shl.b32 %kfa{2 * n}, {a[1]}, {24 - int(a[2])};", f"{ind}shr.s32 {a[0]}, %kfa{2 * n}, 24;"]
+
+
+def _hide_abs16(op, a, defs, ind, n):
+    # abs16-zext: abs.s16 of -32768 and then a zero-extension gives a negative value at -O1 and above. Clang writes abs.s16; nvcc does not.
+    if op != "abs.s16" or len(a) != 2: return None
+    return [f"{ind}cvt.s32.s16 %kfa{2 * n}, {a[1]};", f"{ind}abs.s32 %kfa{2 * n}, %kfa{2 * n};", f"{ind}cvt.u16.u32 {a[0]}, %kfa{2 * n};"]
+
+
 def _hide_const_arg(op, a, defs, ind, n):
     # const-fold (constant-folding/ in this repository): float arithmetic on constants is folded with a different rounding at -O1 and above.
     # Reached when a call with constant arguments is inlined; the same xor makes the argument a run-time value.
+    if re.fullmatch(r"(add|sub|mul)(\.rn)?\.f32", op) and len(a) == 3:
+        # the same for arithmetic written with a constant operand (nvcc leaves rintf(constant) + constant to ptxas)
+        k = [i for i in (1, 2) if re.fullmatch(r"0f[0-9A-Fa-f]{8}", a[i])]
+        if len(k) != 1: return None
+        b = list(a); b[k[0]] = f"%kfa{2 * n}"
+        return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.b32 %kfa{2 * n}, {a[k[0]]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};", f"{ind}{op} {b[0]}, {b[1]}, {b[2]};"]
     if op not in ("st.param.f32", "st.param.b32") or len(a) != 2 or not re.fullmatch(r"0f[0-9A-Fa-f]{8}|-?\d+", a[1]): return None
     return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.b32 %kfa{2 * n}, {a[1]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n};"]
 
 
-BROAD = ("mul-bits", "cvt-round-trip")       # rules that rewrite every multiply or conversion
+BROAD = ("mul-bits", "cvt-round-trip", "const-fold")       # rules that rewrite every multiply or conversion
 
 # (name, rule, first release with the bug or None for all): a regression does not explain a hit that an earlier release shows too
 MUL_SINCE = (13, 4, 59)
 KNOWN = [("mul-or", _hide_mul_or, MUL_SINCE), ("mul-and", _hide_mul_and, MUL_SINCE), ("mul-bits", _hide_mul_bits, MUL_SINCE),
-         ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None),
+         ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None), ("abs16-zext", _hide_abs16, None), ("bfe-s8-unsigned", _hide_bfe_s8, None),
          ("approx-fold", _hide_approx, None), ("const-fold", _hide_const_arg, None)]
 
 
@@ -813,7 +847,7 @@ class Fuzzer:
         for name, extra in (("default", []), ("-Xptxas -O0", o0)):
             exe = os.path.join(self.tmp, "repro")
             b = subprocess.run([cc[0], "-w", *cc[1:], *extra, os.path.join(d, "repro.cu"), "-o", exe, *link], capture_output=True, text=True)
-            if b.returncode: st[name] = "did not build"; continue
+            if b.returncode: st[name] = "did not link (clang-linker-wrapper is missing)" if "linker" in b.stderr and cc[0] == self.P["clang"] else "did not build"; continue
             try: st[name] = (subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout.strip().splitlines() or ["no output"])[-1]
             except Exception as e: st[name] = type(e).__name__
         lines += [f"repro.cu with {show(cc)}: -> {st['default']};  with ptxas -O0 -> {st['-Xptxas -O0']}",

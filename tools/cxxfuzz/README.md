@@ -108,6 +108,11 @@ and check that `nvcc repro.cu` fails while `nvcc -Xptxas -O0 repro.cu` passes. I
 second also fails, the installed ptxas and the reference disagree at -O0, and the bucket
 needs a closer look before it is called a bug.
 
+Some modules are built with Clang when it is installed. Clang-built kernels that are undefined
+in C++ on any input are left out, because Clang can turn them into endless loops.
+
+`python3 tests.py` checks the comparison itself on small cases with a known answer.
+
 ## Every input: exhaust.py
 
 256 inputs cannot show a bug that needs one input in a million. `exhaust.py` computes all

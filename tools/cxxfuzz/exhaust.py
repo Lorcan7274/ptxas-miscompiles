@@ -159,6 +159,7 @@ def check(gpu, tmp, a, src, ptx, flags, cfgs, fns):
         m2 = fns(new)
         if ref not in m2 or any(r["cfg"] not in m2 for r in rows): continue
         if all(launch(m2[ref][1], b2, 1, PER, True) == launch(m2[c][1], b2, 1, PER, True) for b2, c in {(r["x"] & ~(PER - 1), r["cfg"]) for r in rows}): name = kn; break
+    if not name and who == {F.platform()["old"]}: sev += "-older"       # the newest release is right on every input
     for r in rows: del r["cfg"]
     share = blocks * 1.0 / ((1 << a.bits) // PER)
     return (f"known-{name}" if name else sev), {**d, "share_of_blocks": share, "rare": share < 1e-3, "rows": rows, "src": src, "ptx": ptx}
