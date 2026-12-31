@@ -89,6 +89,12 @@ def cname(c): return f"{c[0]} -O{c[1]}" + ("" if c[2] else " -fmad=false")
 
 
 # ---------------------------------------------------------------- build
+def _limits():
+    # a compiler that outlives its worker still stops: CPU seconds and address space are capped for it and its children
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (4 * NVCC_TIMEOUT, 4 * NVCC_TIMEOUT)); resource.setrlimit(resource.RLIMIT_AS, (12 << 30, 12 << 30))
+
+
 def nvcc_ptx(src, tmp, extra=()):
     """C++ -> PTX with nvcc at its default flags. Returns (ptx text or None, first error line)."""
     P = platform(); cu, ptx = os.path.join(tmp, "m.cu"), os.path.join(tmp, "m.ptx"); open(cu, "w").write(src)
@@ -99,7 +105,7 @@ def nvcc_ptx(src, tmp, extra=()):
         cmd = ([P["clang"], "-w", "-x", "cuda", "--cuda-device-only", f"--cuda-path={P['cuda']}", f"--cuda-gpu-arch={arch}", *extra, "-S", cu, "-o", ptx] if clang
                else [P["nvcc"], "-w", f"-arch={arch}", *extra, "-ptx", cu, "-o", ptx])
         # the compiler in its own process group: on a timeout the processes behind it have to go too
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, preexec_fn=_limits)
         try: so, se = p.communicate(timeout=NVCC_TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL); p.communicate(); return None, "nvcc timeout"
@@ -502,6 +508,13 @@ def _hide_approx(op, a, defs, ind, n):
     return out + [f"{ind}mov.f32 %kfc{n}, {a[2]};", f"{ind}xor.b32 %kfc{n}, %kfc{n}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n}, %kfc{n};"]
 
 
+def _hide_const_arg(op, a, defs, ind, n):
+    # const-fold (constant-folding/ in this repository): float arithmetic on constants is folded with a different rounding at -O1 and above.
+    # Reached when a call with constant arguments is inlined; the same xor makes the argument a run-time value.
+    if op != "st.param.f32" or len(a) != 2 or not a[1].startswith("0f"): return None
+    return [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.f32 %kfa{2 * n}, {a[1]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};", f"{ind}st.param.f32 {a[0]}, %kfa{2 * n};"]
+
+
 BROAD = ("mul-bits", "cvt-round-trip")       # rules that rewrite every multiply or conversion
 
 # (name, rule, first release with the bug or None for all): a regression does not explain a hit that an earlier release shows too
@@ -673,9 +686,9 @@ class Fuzzer:
             if cfg not in bad and isinstance(outs[configs[0]], list) and isinstance(outs[cfg], list): return name
         return None
 
-    def module_approx(self, r, k, cfg, flags):
-        """A kernel that is wrong only inside its module: is it correct once no .approx operand is a constant (in a function shared with other kernels)?"""
-        ptx = r["build"]["ptx"]; new = _rewrite(ptx, _hide_approx); configs = [self.cfgs[0], cfg]; nk = len(r["bodies"])
+    def module_known(self, r, k, cfg, flags, rule):
+        """A kernel that is wrong only inside its module: is it correct once the rule has rewritten the module (the cause is in a function shared with other kernels)?"""
+        ptx = r["build"]["ptx"]; new = _rewrite(ptx, rule); configs = [self.cfgs[0], cfg]; nk = len(r["bodies"])
         if new == ptx: return False
         imgs = {c: assemble(new, c, self.tmp)[1] for c in configs}
         if not all(imgs.values()): return False
@@ -735,8 +748,9 @@ class Fuzzer:
         if s0 is not None and cfg in bad0: sev = s0          # judged on the builds of this triage only
         if s0 != sev:
             # only wrong next to the other kernels of its module: keep the whole module
-            if not self.a.no_known and self.module_approx(r, k, cfg, flags):
-                bucket = "known-approx-fold"; self.save_raw(bucket, r, info); return bucket, "inside its module only; correct when no .approx operand is a constant"
+            for name, rule, why in (() if self.a.no_known else (("approx-fold", _hide_approx, "no .approx operand is a constant"), ("const-fold", _hide_const_arg, "no float argument of a call is a constant"))):
+                if self.module_known(r, k, cfg, flags, rule):
+                    bucket = "known-" + name; self.save_raw(bucket, r, info); return bucket, f"inside its module only; correct when {why}"
             bucket = f"{sev}-only-inside-module"; self.save_raw(bucket, r, info); return bucket, "does not reproduce as a single kernel"
         name = None if self.a.no_known else self.known(ptx0, cases, configs, cfg, fl0, who)
         if name:
