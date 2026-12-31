@@ -27,7 +27,7 @@ which inputs ran without a NaN, an infinity, a subnormal or a -0.0:
 Hits are reduced by deleting statements, grouped into findings/<bucket>/ and given a standalone repro.cu.
 Output in --out: log.csv, STATUS.md, findings/. A run continues after the last module in log.csv.
 """
-import argparse, collections, csv, ctypes, json, multiprocessing, os, random, re, shutil, signal, struct, subprocess, sys, tempfile, time
+import glob, argparse, collections, csv, ctypes, json, multiprocessing, os, random, re, shutil, signal, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +37,10 @@ import cxxgen as G
 NIN, NOUT = G.NIN, G.NOUT
 MARK = 0xA5A5A5A5
 EXAMPLES = 5                    # sources kept per bucket
+# nvcc writes different PTX for the same source depending on the target and on how far its own optimiser goes;
+# other front ends (NVRTC, Numba, CUDA.jl) hand ptxas code that is less cleaned up than nvcc's default.
+FRONTENDS = [((), 8), (("-arch=sm_89",), 3), (("-arch=sm_75",), 2), (("-Xcicc", "-O2"), 2), (("-Xcicc", "-O1"), 2), (("-Xcicc", "-O0"), 3),
+             (("clang", "-O2"), 4), (("clang", "-O1"), 1)]          # "clang" first: Clang writes the PTX instead of nvcc; left out when there is no clang
 NVCC_TIMEOUT = 45               # seconds for one module; nvcc normally needs under one
 REDUCE_SPECIAL = 30             # "special" hits reduced per session; later ones are only counted
 LOG_COLS = ["utc", "elapsed_s", "seed", "module", "kernel", "verdict", "bucket", "bad_cases", "wrong_builds", "detail"]
@@ -54,10 +58,31 @@ def platform():
         cfgs = [(new, 0, 0), (new, 3, 1), (new, 3, 0)] + ([(old, 3, 1), (old, 3, 0), (old, 0, 0)] if old else [])
         os.environ["CXXFUZZ_PLATFORM"] = json.dumps({
             "gpu": platform_info.gpu_arch(), "nvcc": nvcc, "new": new, "old": old, "paths": {v: d["releases"][v] for v in d["arch_of"]},
-            "arch_of": d["arch_of"], "configs": cfgs,
+            "arch_of": d["arch_of"], "configs": cfgs, "cuda": os.path.dirname(os.path.dirname(os.path.realpath(nvcc))), **find_clang(),
             "nvcc_version": re.search(r"V[\d.]+", subprocess.run([nvcc, "--version"], capture_output=True, text=True).stdout)[0]})
     p = json.loads(os.environ["CXXFUZZ_PLATFORM"]); p["configs"] = [tuple(c) for c in p["configs"]]
     return p
+
+
+def find_clang():
+    """The newest clang that can write PTX, or none."""
+    cands = sorted(glob.glob("/usr/lib/llvm-*/bin/clang"), key=lambda x: int(re.search(r"llvm-(\d+)", x)[1]), reverse=True) + [shutil.which("clang") or ""]
+    for c in filter(None, cands):
+        try: v = re.search(r"version ([\d.]+)", subprocess.run([c, "--version"], capture_output=True, text=True, timeout=20).stdout)
+        except Exception: continue
+        if v: return {"clang": c, "clang_version": v[1]}
+    return {"clang": None, "clang_version": None}
+
+
+def frontends():
+    return [(f, w) for f, w in FRONTENDS if f[:1] != ("clang",) or platform()["clang"]]
+
+
+def fe_name(flags):
+    """The compiler and flags that wrote a module's PTX, for reports."""
+    P = platform(); flags = list(flags)
+    if flags[:1] == ["clang"]: return f"clang {P['clang_version']} {' '.join(flags[1:])}".strip()
+    return f"nvcc {P['nvcc_version']} {' '.join(flags)}".strip()
 
 
 def cname(c): return f"{c[0]} -O{c[1]}" + ("" if c[2] else " -fmad=false")
@@ -67,9 +92,14 @@ def cname(c): return f"{c[0]} -O{c[1]}" + ("" if c[2] else " -fmad=false")
 def nvcc_ptx(src, tmp, extra=()):
     """C++ -> PTX with nvcc at its default flags. Returns (ptx text or None, first error line)."""
     P = platform(); cu, ptx = os.path.join(tmp, "m.cu"), os.path.join(tmp, "m.ptx"); open(cu, "w").write(src)
-    for arch in dict.fromkeys([P["gpu"], P["gpu"][:-1] + "0"]):
-        # nvcc in its own process group: on a timeout the compiler behind it has to go too
-        p = subprocess.Popen([P["nvcc"], "-w", f"-arch={arch}", *extra, "-ptx", cu, "-o", ptx], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    own = [x for x in extra if x.startswith("-arch=")]; extra = [x for x in extra if x not in own]
+    clang = extra[:1] == ["clang"] or extra[:1] == ("clang",); extra = list(extra)[1:] if clang else list(extra)
+    if clang and not P["clang"]: return None, "no clang"
+    for arch in [own[-1][6:]] if own else dict.fromkeys([P["gpu"], P["gpu"][:-1] + "0"]):
+        cmd = ([P["clang"], "-w", "-x", "cuda", "--cuda-device-only", f"--cuda-path={P['cuda']}", f"--cuda-gpu-arch={arch}", *extra, "-S", cu, "-o", ptx] if clang
+               else [P["nvcc"], "-w", f"-arch={arch}", *extra, "-ptx", cu, "-o", ptx])
+        # the compiler in its own process group: on a timeout the processes behind it have to go too
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try: so, se = p.communicate(timeout=NVCC_TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL); p.communicate(); return None, "nvcc timeout"
@@ -115,12 +145,27 @@ def host_flags(src, cases, nk, tmp):
     return res
 
 
+def defined_everywhere(src, cases, nk, tmp):
+    """Per kernel: no input is undefined in C++. Clang may turn undefined code into a loop that never ends, so its kernels are checked before they run."""
+    fl = host_flags(src, cases, nk, tmp)
+    return [bool(fl) and not any(x & 2 for x in fl[k]) for k in range(nk)]
+
+
 # ---------------------------------------------------------------- inputs
 def f32(x): return struct.unpack("<I", struct.pack("<f", x))[0]
 
 
-def make_cases(rng, n, specials=0.0):
-    """n input vectors of ordinary numbers: 4 floats, 2 ints, 2 unsigned. `specials` is the chance of a special float."""
+def constants(src):
+    """The integer constants written in the kernels of a module."""
+    body = src.split(G.PRELUDE)[-1]
+    return sorted({int(m, 0) & 0xFFFFFFFF for m in re.findall(r"(?<![\w.])(0x[0-9a-fA-F]+|[1-9]\d*)(?:u|ull|ll)?(?![\w.])", body)})
+
+
+def make_cases(rng, n, specials=0.0, consts=()):
+    """n input vectors of ordinary numbers: 4 floats, 2 ints, 2 unsigned. `specials` is the chance of a special float.
+    A quarter of the integers sit on or next to one of `consts`, where a compare or a mask in the kernel changes its answer."""
+    def near():
+        c = rng.choice(consts); return rng.choice([c, c, c + 1, c - 1, -c, ~c, c * 2, c >> 1, c | 0x80000000]) & 0xFFFFFFFF
     def fl():
         if rng.random() < specials: return rng.choice(SPECIAL_F)
         k = rng.random()
@@ -130,6 +175,7 @@ def make_cases(rng, n, specials=0.0):
         if k < 0.80: return f32(rng.uniform(-10, 10))
         return f32(rng.choice([-1, 1]) * 10 ** rng.uniform(-4, 5))
     def it():
+        if consts and rng.random() < 0.25: return near()
         k = rng.random()
         if k < 0.40: return rng.randint(0, 16)
         if k < 0.55: return rng.randint(-16, -1) & 0xFFFFFFFF
@@ -138,6 +184,7 @@ def make_cases(rng, n, specials=0.0):
         if k < 0.95: return rng.getrandbits(32)
         return rng.choice([0x7FFFFFFF, 0x80000000, 0xFFFFFFFF])
     def un():
+        if consts and rng.random() < 0.25: return near()
         k = rng.random()
         if k < 0.45: return rng.randint(0, 16)
         if k < 0.60: return rng.randint(0, 1000)
@@ -199,18 +246,50 @@ def compare(outs, configs):
 PASS_THROUGH = ("neg", "mov", "abs", "selp", "min", "max", "copysign")   # ptxas can see a product through these
 
 
+PART = r"(?m)^(?=\.(?:visible |weak )?\.?(?:entry|func)\b)"
+CALL = re.compile(r"\bcall(?:\.uni)?\s+(?:\([^)]*\)\s*,)?\s*([\w$.]+)")
+
+
+def functions(ptx):
+    """{name: text} for every kernel and function defined in the PTX."""
+    out = {}
+    for part in re.split(PART, ptx):
+        m = re.match(r"\.(?:visible |weak )?\.?(?:entry|func)\s+(?:\([^)]*\)\s*)?([\w$.]+)", part)
+        if m and ("{" in part or m[1] not in out): out[m[1]] = part
+    return out
+
+
+def reach(funcs, name):
+    """The text of a function and of everything it calls, or None when it calls something not defined here."""
+    seen, todo = [], [name]
+    while todo:
+        n = todo.pop()
+        if n in seen: continue
+        if n not in funcs: return None
+        seen.append(n); todo += CALL.findall(funcs[n])
+    return [funcs[n] for n in seen]
+
+
+def kernels(ptx):
+    f = functions(ptx)
+    return [(int(n[1:]), f[n], reach(f, n)) for n in f if re.fullmatch(r"k\d+", n)]
+
+
 def fusable(ptx):
     """{kernel index: True when ptxas may fuse a multiply into an add or subtract there}.
     ptxas may only fuse instructions that carry no rounding modifier. A kernel is fusable when the result of
     such a multiply can reach such an add or sub, directly or through PASS_THROUGH, on any path (loops
-    included: the order of the lines is ignored), or when it calls a function."""
+    included: the order of the lines is ignored). Values passed to a function go through memory, so a kernel
+    that calls one is fusable when it and its callees hold such a multiply and such an add anywhere."""
     out = {}
-    for m in re.finditer(r"\.entry\s+k(\d+)\s*\((.*?)\n\}", ptx, flags=re.S):
+    for k, own, all_ in kernels(ptx):
+        if all_ is None: out[k] = True; continue
+        if len(all_) > 1:
+            t = "\n".join(all_); out[k] = bool(re.search(r"^\s*(?:@!?%\w+\s+)?mul\.f(?:32|64)\s", t, flags=re.M) and re.search(r"^\s*(?:@!?%\w+\s+)?(?:add|sub)\.f(?:32|64)\s", t, flags=re.M)); continue
         ins = []
-        for line in m[2].splitlines():
+        for line in own.splitlines():
             t = re.match(r"\s*(?:@!?%\w+\s+)?([\w.]+)\s+(.*?);", line)
             if t: ins.append((t[1], [a.strip() for a in t[2].split(",")]))
-        hit = any(op.startswith("call") for op, _ in ins)
         taint = {a[0] for op, a in ins if op in ("mul.f32", "mul.f64")}
         grew = True
         while grew:
@@ -218,8 +297,7 @@ def fusable(ptx):
             for op, a in ins:
                 if op.split(".")[0] in PASS_THROUGH and a[0] not in taint and any(x in taint for x in a[1:]):
                     taint.add(a[0]); grew = True
-        hit = hit or any(op in ("add.f32", "add.f64", "sub.f32", "sub.f64") and any(x in taint for x in a[1:]) for op, a in ins)
-        out[int(m[1])] = hit
+        out[k] = any(op in ("add.f32", "add.f64", "sub.f32", "sub.f64") and any(x in taint for x in a[1:]) for op, a in ins)
     return out
 
 
@@ -233,6 +311,206 @@ def drop_fused(bad, fus):
     return n
 
 
+def approx(ptx):
+    """Indices of the kernels that use an .approx instruction, in their own code or in a function they call.
+    ptxas computes those at compile time when the operand is a constant, and the last bits differ from the hardware's."""
+    return {k for k, own, all_ in kernels(ptx) if all_ is None or any(".approx" in t for t in all_)}
+
+
+def drop_approx(bad, outs, ref, ulps=64):
+    """Forget the cases where only float results differ, each by a few last bits; a build left with none is not wrong."""
+    def close(a, b): return all(x == y or (G.OUT_KINDS[i] == "f" and (x ^ y) < 0x80000000 and abs(x - y) <= ulps) for i, (x, y) in enumerate(zip(a, b)))
+    for c in list(bad):
+        bad[c] = [t for t in bad[c] if not close(outs[c][t], ref[t])]
+        if not bad[c]: del bad[c]
+
+
+# ---- known bugs: an equivalent rewrite of the PTX that hides one bug's trigger. A hit that goes away under it is that bug.
+INS = re.compile(r"^(\s*)(?:@!?%\w+\s+)?([\w.]+)\s+(.*?);\s*$")
+
+
+def _rewrite(ptx, rule):
+    """Apply rule(op, args, defs, indent, n) -> replacement lines or None to every instruction of every kernel."""
+    out = []; n = 0
+    for part in re.split(r"(?m)^(?=\.(?:visible |weak )?\.?(?:entry|func)\b)", ptx):
+        lines = part.split("\n"); defs = {}; ins = []
+        for l in lines:
+            m = INS.match(l)
+            if m:
+                a = [x.strip().strip("{} ") for x in m[3].split(",")]; nd = m[3].count(",", 0, m[3].find("}")) + 1 if m[3].lstrip().startswith("{") else 1
+                for x in a[:nd]: defs.setdefault(x, []).append(m[2])
+                ins += [(m[2], [x] + a[nd:]) for x in a[:nd]]
+        # registers that hold a product, or something computed from one without another multiply
+        prod = {a[0] for op, a in ins if op.startswith(("mul.lo", "mad.lo", "mul.wide"))}; grew = True
+        while grew:
+            grew = False
+            for op, a in ins:
+                if op.split(".")[0] in ("shl", "shr", "add", "sub", "mov", "xor", "or", "and", "not", "neg", "cvt") and a[0] not in prod and any(x in prod for x in a[1:]): prod.add(a[0]); grew = True
+        defs["products"] = prod
+        res = []
+        for l in lines:
+            m = INS.match(l); new = None
+            if m and not l.lstrip().startswith("@"): new = rule(m[2], [a.strip() for a in m[3].split(",")], defs, m[1], n)
+            if new: n += 1; res += new
+            else: res.append(l)
+        part = "\n".join(res)
+        if part != "\n".join(lines): part = part.replace("\n{\n", f"\n{{\n\t.reg .b32 %kfa<{2 * n + 2}>; .reg .b64 %kfb<{2 * n + 2}>; .reg .f32 %kfc<{n + 1}>;\n", 1)
+        out.append(part)
+    return "".join(out)
+
+
+REG = r"%(?:rd|rs|r|fd|f|p)\d+"
+
+
+def reads_undefined(ptx):
+    """Indices of the kernels that can read a register before anything wrote it: nvcc emits that for C++ undefined behaviour.
+    A register counts as written at a point when every path from the start of the kernel writes it."""
+    out = set()
+    for k, own, _ in kernels(ptx):
+        tables = {m[1]: re.findall(r"\$[\w$.]+", m[2]) for m in re.finditer(r"([\w$.]+):\s*\.branchtargets\s+([^;]*);", own)}
+        text = re.sub(r"[\w$.]+:\s*\.branchtargets\s+[^;]*;", "", own)
+        blocks = [[None, [], None]]                      # label, [(reads, writes)], successors (None = falls through)
+        for l in text.split("\n"):
+            lab = re.match(r"\s*([\w$.]+):", l)
+            if lab: blocks.append([lab[1], [], None]); l = l[lab.end():]
+            if re.match(r"\s*(?:ret|exit|trap)\b", l): blocks[-1][2] = []; blocks.append([None, [], None]); continue
+            m = INS.match(l)
+            if not m: continue
+            op, args = m[2], m[3]; guard = re.findall(r"%p\d+", l[:m.start(2)])
+            if op.startswith(("st.", "bra", "brx", "prefetch")): reads, writes = re.findall(REG, args), []
+            elif args.lstrip().startswith("{"): cl = args.find("}"); writes, reads = re.findall(REG, args[:cl]), re.findall(REG, args[cl:])
+            else:
+                first, _, rest = args.partition(","); writes = re.findall(REG, first)
+                reads = re.findall(REG, re.sub(r"\{[^}]*\}", "", rest) if op.startswith("mov.") else rest)   # nvcc packs a half it never set and drops it again
+            blocks[-1][1].append((reads + guard, writes))
+            if op.startswith("bra"):
+                tgt = re.findall(r"\$?[\w$.]+", args)[-1]; blocks[-1][2] = [tgt] if not guard else [tgt, None]; blocks.append([None, [], None])
+            elif op.startswith("brx"):
+                blocks[-1][2] = tables.get(re.findall(r"\$[\w$.]+", args)[-1], []); blocks.append([None, [], None])
+        idx = {b[0]: i for i, b in enumerate(blocks) if b[0]}; n = len(blocks); preds = [[] for _ in range(n)]; succs = [[] for _ in range(n)]
+        for i, b in enumerate(blocks):
+            for t in ([None] if b[2] is None else b[2]):
+                j = i + 1 if t is None else idx.get(t)
+                if j is not None and j < n: preds[j].append(i); succs[i].append(j)
+        bit = {}                                         # register -> one bit; a set of registers is an int
+        for b in blocks:
+            for rd, wr in b[1]:
+                for r in wr: bit.setdefault(r, 1 << len(bit))
+        full = (1 << len(bit)) - 1; gen = [0] * n
+        for i, b in enumerate(blocks):
+            for rd, wr in b[1]:
+                for r in wr: gen[i] |= bit[r]
+        inn = [0] + [full] * (n - 1); work = collections.deque(range(1, n)); queued = [True] * n
+        while work:
+            i = work.popleft(); queued[i] = False
+            if not preds[i]: continue
+            new = full
+            for q in preds[i]: new &= inn[q] | gen[q]
+            if new != inn[i]:
+                inn[i] = new
+                for j in succs[i]:
+                    if j and not queued[j]: queued[j] = True; work.append(j)
+        live = {0}; todo = [0]
+        while todo:
+            for j in succs[todo.pop()]:
+                if j not in live: live.add(j); todo.append(j)
+        for i in live:
+            cur = inn[i]
+            for rd, wr in blocks[i][1]:
+                if any(not cur & bit.get(r, 0) for r in rd): out.add(k); break
+                for r in wr: cur |= bit[r]
+            if k in out: break
+    return out
+
+
+def _hide_mul_or(op, a, defs, ind, n):
+    # mul-or: an `or` on something computed from a product becomes an add. a | b written as ~(~a & ~b) is not folded.
+    if op not in ("or.b32", "or.b64") or len(a) != 3 or not (a[1] in defs["products"] or a[2] in defs["products"]): return None
+    bits = 32 if op.endswith("32") else 64; t = "%kfa" if bits == 32 else "%kfb"; x, y = f"{t}{2 * n}", f"{t}{2 * n + 1}"
+    if re.fullmatch(r"-?(0x[0-9a-fA-F]+|\d+)", a[2]): second = f"{ind}mov.b{bits} {y}, {~int(a[2], 0) & ((1 << bits) - 1)};"
+    else: second = f"{ind}not.b{bits} {y}, {a[2]};"
+    return [f"{ind}not.b{bits} {x}, {a[1]};", second, f"{ind}and.b{bits} {x}, {x}, {y};", f"{ind}not.b{bits} {a[0]}, {x};"]
+
+
+def _hide_mul_and(op, a, defs, ind, n):
+    # the same release also folds an `and` with a constant on something computed from a product. a & C written as ~(~a | ~C) is not folded.
+    if op not in ("and.b32", "and.b64") or len(a) != 3 or a[1] not in defs["products"] or not re.fullmatch(r"-?(0x[0-9a-fA-F]+|\d+)", a[2]): return None
+    bits = 32 if op.endswith("32") else 64; t = "%kfa" if bits == 32 else "%kfb"; x = f"{t}{2 * n}"
+    return [f"{ind}not.b{bits} {x}, {a[1]};", f"{ind}or.b{bits} {x}, {x}, {~int(a[2], 0) & ((1 << bits) - 1)};", f"{ind}not.b{bits} {a[0]}, {x};"]
+
+
+def _hide_mul_bits(op, a, defs, ind, n):
+    # the other forms of the same regression (loops, shifts) all need a 32-bit mul.lo or mad.lo. A widening multiply, truncated, is not affected.
+    if op not in ("mul.lo.s32", "mul.lo.u32", "mad.lo.s32", "mad.lo.u32"): return None
+    out = [f"{ind}mul.wide.u32 %kfb{2 * n}, {a[1]}, {a[2]};"]
+    if op.startswith("mul"): return out + [f"{ind}cvt.u32.u64 {a[0]}, %kfb{2 * n};"]
+    return out + [f"{ind}cvt.u32.u64 %kfa{2 * n}, %kfb{2 * n};", f"{ind}add.s32 {a[0]}, %kfa{2 * n}, {a[3]};"]
+
+
+def _hide_cvt_round_trip(op, a, defs, ind, n):
+    # cvt-round-trip: u32 -> f32 -> u32 is folded into the conversion before it. abs of a value that is never negative breaks the chain.
+    if not re.fullmatch(r"cvt\.r\w+\.f32\.u32", op): return None
+    return [f"{ind}{op} %kfc{n}, {a[1]};", f"{ind}abs.f32 {a[0]}, %kfc{n};"]
+
+
+def _hide_neg_abs(op, a, defs, ind, n):
+    # neg-abs-compare: -abs(x) compared with a negative constant is folded to false. ~abs(x) + 1 is not.
+    if op != "neg.s32" or defs.get(a[1]) != ["abs.s32"]: return None
+    return [f"{ind}not.b32 %kfa{2 * n}, {a[1]};", f"{ind}add.s32 {a[0]}, %kfa{2 * n}, 1;"]
+
+
+def _hide_unpack(op, a, defs, ind, n):
+    # unpack-hi-loop: the high half of a 64-bit product taken with mov.b64 {lo, hi}, shifted and subtracted in a loop. A shift and a cvt are not affected.
+    if op != "mov.b64" or len(a) != 3 or not a[0].startswith("{"): return None
+    lo, hi, src = a[0].strip("{ "), a[1].strip("} "), a[2]; out = []
+    if lo != "_": out.append(f"{ind}cvt.u32.u64 {lo}, {src};")
+    if hi != "_": out += [f"{ind}shr.u64 %kfb{2 * n}, {src}, 32;", f"{ind}cvt.u32.u64 {hi}, %kfb{2 * n};"]
+    return out
+
+
+def _hide_unpack16(op, a, defs, ind, n):
+    # narrow-load-unpack: mov.b32 {lo, hi} of a register filled by an 8- or 16-bit load gives the low half as the high half.
+    if op in ("bfe.s32", "bfe.u32") and len(a) == 4 and a[2].isdigit() and a[3].isdigit() and defs.get(a[1]) and all(re.fullmatch(r"ld\..*\.[su](8|16)", x) for x in defs[a[1]]):
+        pos, ln = int(a[2]), int(a[3])      # the same after a bit-field extract: done with two shifts
+        if 0 < ln and pos + ln <= 32: return [f"{ind}shl.b32 %kfa{2 * n}, {a[1]}, {32 - pos - ln};", f"{ind}shr.{op[4]}32 {a[0]}, %kfa{2 * n}, {32 - ln};"]
+    if op != "mov.b32" or len(a) != 3 or not a[0].startswith("{"): return None
+    lo, hi, src = a[0].strip("{ "), a[1].strip("} "), a[2]; out = []
+    if lo != "_": out.append(f"{ind}cvt.u16.u32 {lo}, {src};")
+    if hi != "_": out += [f"{ind}shr.u32 %kfa{2 * n}, {src}, 16;", f"{ind}cvt.u16.u32 {hi}, %kfa{2 * n};"]
+    return out
+
+
+def _hide_shl32_or(op, a, defs, ind, n):
+    # shl32-or: w = (w << 32) | y on one side of a branch, then w >> 32, gives y. An add in place of the or is correct.
+    if op != "or.b64" or len(a) != 3 or not any(defs.get(x) and all(d == "shl.b64" for d in defs[x]) for x in a[1:]): return None
+    return [f"{ind}add.s64 {a[0]}, {a[1]}, {a[2]};"]
+
+
+def _hide_call_square(op, a, defs, ind, n):
+    # call-twice-product: the product of two loaded floats (two call results, or two loads of one address with a store between)
+    # is treated as a square (never negative) in a default build. A multiply with a rounding mode is not.
+    if op not in ("mul.f32", "mul.f64") or len(a) != 3 or a[1] == a[2] or not all(defs.get(x) and all(d.startswith("ld.") for d in defs[x]) for x in a[1:]): return None
+    return [f"{ind}mul.rn.{op[4:]} {a[0]}, {a[1]}, {a[2]};"]
+
+
+def _hide_approx(op, a, defs, ind, n):
+    # not a bug: ptxas computes an .approx instruction on a constant at compile time and the last bits differ from the hardware's.
+    # xor with %tid.y (0 in every launch here, unknown to ptxas) makes the operand a run-time value.
+    if ".approx" not in op or not op.endswith(".f32") or len(a) not in (2, 3): return None
+    out = [f"{ind}mov.u32 %kfa{2 * n + 1}, %tid.y;", f"{ind}mov.f32 %kfa{2 * n}, {a[1]};", f"{ind}xor.b32 %kfa{2 * n}, %kfa{2 * n}, %kfa{2 * n + 1};"]
+    if len(a) == 2: return out + [f"{ind}{op} {a[0]}, %kfa{2 * n};"]
+    return out + [f"{ind}mov.f32 %kfc{n}, {a[2]};", f"{ind}xor.b32 %kfc{n}, %kfc{n}, %kfa{2 * n + 1};", f"{ind}{op} {a[0]}, %kfa{2 * n}, %kfc{n};"]
+
+
+BROAD = ("mul-bits", "cvt-round-trip")       # rules that rewrite every multiply or conversion
+
+# (name, rule, first release with the bug or None for all): a regression does not explain a hit that an earlier release shows too
+MUL_SINCE = (13, 4, 59)
+KNOWN = [("mul-or", _hide_mul_or, MUL_SINCE), ("mul-and", _hide_mul_and, MUL_SINCE), ("mul-bits", _hide_mul_bits, MUL_SINCE),
+         ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None),
+         ("approx-fold", _hide_approx, None)]
+
+
 def drop_undefined(bad, flags):
     """Forget the cases whose run was undefined in C++ (flag 2); a build left with none is not wrong."""
     for c in list(bad):
@@ -242,7 +520,7 @@ def drop_undefined(bad, flags):
 
 def severity(bad, outs, ref, flags):
     """SEVERE: a wrong case whose run was all ordinary numbers. payload: only NaN bits differ. Otherwise special."""
-    if any(not flags[t] for d in bad.values() for t in d): return "SEVERE"
+    if any(not flags[t] and not loose_same(outs[c][t], ref[t]) for c, d in bad.items() for t in d): return "SEVERE"
     if all(loose_same(outs[c][t], ref[t]) for c, d in bad.items() for t in d): return "payload"
     return "special"
 
@@ -253,11 +531,16 @@ def work(job):
     tmp = tempfile.mkdtemp(prefix="cxxfuzz-w-")
     try:
         bodies = [G.gen(random.Random(f"{seed}/cxx/{idx}/{k}"), opts["weights"]) for k in range(opts["kernels"])]
-        cases = make_cases(random.Random(f"{seed}/cases/{idx}"), opts["cases"], opts["specials"])
-        src = G.module(bodies, f"// cxxfuzz seed {seed} module {idx}")
-        return {"idx": idx, "bodies": bodies, "src": src, "cases": cases, "build": build(src, tmp, extra=opts["nvcc_flags"])}
+        flags = list(opts["nvcc_flags"])
+        if opts["frontends"]: fe = frontends(); fr = random.Random(f"{seed}/fe/{idx}"); flags += fr.choices([f for f, w in fe], [w for f, w in fe])[0]
+        src = G.module(bodies, f"// cxxfuzz seed {seed} module {idx}, {fe_name(flags)}")
+        cases = make_cases(random.Random(f"{seed}/cases/{idx}"), opts["cases"], opts["specials"], constants(src))
+        if flags[:1] == ["clang"]:
+            ok = defined_everywhere(src, cases, len(bodies), tmp); bodies = [b if o else [] for b, o in zip(bodies, ok)]
+            src = G.module(bodies, f"// cxxfuzz seed {seed} module {idx}, {fe_name(flags)}; {ok.count(False)} kernels emptied (undefined in C++ on some input)")
+        return {"idx": idx, "bodies": bodies, "src": src, "cases": cases, "flags": flags, "build": build(src, tmp, extra=flags)}
     except Exception as e:
-        return {"idx": idx, "bodies": [], "src": "", "cases": [], "build": {"ptx": None, "err": f"{type(e).__name__}: {e}", "cubins": {}, "status": {}}}
+        return {"idx": idx, "bodies": [], "src": "", "cases": [], "flags": [], "build": {"ptx": None, "err": f"{type(e).__name__}: {e}", "cubins": {}, "status": {}}}
     finally: shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -302,8 +585,8 @@ def signature(body):
 STANDALONE = r"""// Found by cxxfuzz (seed %(seed)s, module %(idx)s, kernel %(k)s). Same PTX, different results:
 //   %(wrong)s
 // against ptxas -O0. Input: 4 floats, 2 ints, 2 unsigned, as bit patterns. "want" is what -O0 gives.
-//   nvcc repro.cu -o repro && ./repro
-//   nvcc -Xptxas -O0 repro.cu -o repro0 && ./repro0
+//   %(cc)s repro.cu -o repro && ./repro
+//   %(cc0)s repro.cu -o repro0 && ./repro0
 #include <cstdio>
 %(prelude)s
 %(body)s
@@ -342,8 +625,8 @@ class Fuzzer:
         self.kernels = 0; self.modules = 0; self.reduced_special = 0; self.triage_s = 0.0
         self.fus_seen = [0, 0]                       # kernels ptxas may fuse in, kernels
         self.ord_seen = [0, 0]                       # ordinary cases, cases, in the modules sampled for the status
-        self.opts = {"kernels": a.kernels, "cases": a.cases, "specials": a.specials, "weights": json.loads(a.weights) if a.weights else {},
-                     "nvcc_flags": a.nvcc_flags.split() if a.nvcc_flags else []}
+        self.opts = {"kernels": a.kernels, "cases": a.cases, "specials": a.specials, "weights": {**G.PROFILES.get(a.profile, {}), **(json.loads(a.weights) if a.weights else {})},
+                     "nvcc_flags": a.nvcc_flags.split() if a.nvcc_flags else [], "frontends": a.frontends == "mix"}
         self.gpu = Runner(a.cases)
 
     def beat(self, what):
@@ -357,17 +640,50 @@ class Fuzzer:
         """{cfg: [per kernel: tuples or status]} for every build that assembled."""
         return {c: self.gpu.run(img, nk, cases) for c, img in b["cubins"].items()}
 
-    def evaluate(self, body, cases, configs):
+    def evaluate(self, body, cases, configs, nvflags=None):
         """One kernel alone: (severity or None, {cfg: bad cases}, outs, flags, src, ptx)."""
-        src = G.module([body]); b = build(src, self.tmp, configs, self.opts["nvcc_flags"])
+        nvf = self.opts["nvcc_flags"] if nvflags is None else nvflags; src = G.module([body])
+        if list(nvf)[:1] == ["clang"] and not defined_everywhere(src, cases, 1, self.tmp)[0]: return None, {}, {}, None, src, None
+        b = build(src, self.tmp, configs, nvf)
         if b["ptx"] is None or configs[0] not in b["cubins"]: return None, {}, {}, None, src, None
         res = self.run_all(b, 1, cases); outs = {c: r[0] for c, r in res.items()}
         bad, status = compare(outs, configs); drop_fused(bad, fusable(b["ptx"]).get(0, True))
-        if not bad: return None, {}, outs, None, src, b["ptx"]
+        if not bad or reads_undefined(b["ptx"]): return None, {}, outs, None, src, b["ptx"]
         fl = host_flags(src, cases, 1, self.tmp)
         flags = fl[0] if fl else b"\1" * len(cases); drop_undefined(bad, flags)
         if not bad: return None, {}, outs, flags, src, b["ptx"]
         return severity(bad, outs, outs[configs[0]], flags), bad, outs, flags, src, b["ptx"]
+
+    def known(self, ptx, cases, configs, cfg, flags, releases=()):
+        """Name of the known bug that explains this single-kernel hit, or None. releases: every release with a wrong optimised build."""
+        ver = lambda v: tuple(int(x) for x in re.findall(r"\d+", v))
+        ok = [(n_, r_) for n_, r_, since in KNOWN if not (since and any(ver(v) < since for v in releases))]
+        # last: two known bugs in one kernel. Only the rules that rewrite one exact pattern, so a new bug is not hidden with them.
+        narrow = [(n_, r_) for n_, r_ in ok if n_ not in BROAD and _rewrite(ptx, r_) != ptx]
+        if len(narrow) > 1:
+            ok.append(("+".join(n_ for n_, _ in narrow), lambda *x: next((o for o in (r_(*x) for _, r_ in narrow) if o is not None), None)))
+        for name, rule in ok:
+            new = _rewrite(ptx, rule)
+            if new == ptx: continue
+            imgs = {c: assemble(new, c, self.tmp)[1] for c in configs}
+            if not all(imgs.values()): continue
+            outs = {c: self.gpu.run(img, 1, cases)[0] for c, img in imgs.items()}
+            bad, _ = compare(outs, configs); drop_fused(bad, fusable(new).get(0, True))
+            if flags: drop_undefined(bad, flags)
+            if cfg not in bad and isinstance(outs[configs[0]], list) and isinstance(outs[cfg], list): return name
+        return None
+
+    def module_approx(self, r, k, cfg, flags):
+        """A kernel that is wrong only inside its module: is it correct once no .approx operand is a constant (in a function shared with other kernels)?"""
+        ptx = r["build"]["ptx"]; new = _rewrite(ptx, _hide_approx); configs = [self.cfgs[0], cfg]; nk = len(r["bodies"])
+        if new == ptx: return False
+        imgs = {c: assemble(new, c, self.tmp)[1] for c in configs}
+        if not all(imgs.values()): return False
+        outs = {c: self.gpu.run(img, nk, r["cases"]) for c, img in imgs.items()}
+        if not all(isinstance(o, list) and isinstance(o[k], list) for o in outs.values()): return False
+        outs = {c: o[k] for c, o in outs.items()}; bad, _ = compare(outs, configs); drop_fused(bad, fusable(new).get(k, True))
+        if flags: drop_undefined(bad, flags)
+        return cfg not in bad
 
     def handle(self, r):
         idx = r["idx"]; self.beat(f"module {idx}"); b = r["build"]; nk = len(r["bodies"]); cases = r["cases"]
@@ -381,7 +697,7 @@ class Fuzzer:
             self.save_raw("PTXAS-" + ("CRASH" if any("CRASH" in s for s in broken.values()) else "TIMEOUT"), r, {"status": {cname(c): s for c, s in broken.items()}})
             self.row(idx, "", "ptxas-failed", "PTXAS", wrong=" ".join(cname(c) for c in broken), detail=str(sorted(set(broken.values()))))
         if self.cfgs[0] not in b["cubins"]: return self.row(idx, "", "nobuild", detail=str(b["status"].get(self.cfgs[0])))
-        res = self.run_all(b, nk, cases); self.modules += 1; self.kernels += nk; flags = None; hits = 0; fmad = 0; undef = 0; fus = fusable(b["ptx"]); self.fus_seen[0] += sum(fus.values()); self.fus_seen[1] += nk
+        res = self.run_all(b, nk, cases); self.modules += 1; self.kernels += nk; flags = None; hits = 0; fmad = 0; undef = 0; fus = fusable(b["ptx"]); unset = reads_undefined(b["ptx"]); apx = approx(b["ptx"]); self.fus_seen[0] += sum(fus.values()); self.fus_seen[1] += nk
         if idx % 20 == 0:                      # sample: how many runs are ordinary
             flags = host_flags(r["src"], cases, nk, self.tmp)
             if flags: self.ord_seen[0] += sum(f.count(0) for f in flags); self.ord_seen[1] += nk * len(cases)
@@ -392,7 +708,7 @@ class Fuzzer:
                 self.save_raw("GPU-FAULT", r, {"kernel": k, "status": {cname(c): s for c, s in status.items()}}); hits += 1
                 self.row(idx, k, "gpu-fault", "GPU-FAULT", wrong=" ".join(cname(c) for c, s in status.items() if s == "FAULT")); break
             if bad: fmad += bool(drop_fused(bad, fus.get(k, True)))
-            if not bad: continue
+            if not bad or k in unset: continue
             if flags is None: flags = host_flags(r["src"], cases, nk, self.tmp)
             fl = flags[k] if flags else b"\1" * len(cases); drop_undefined(bad, fl)
             if not bad: undef += 1; continue
@@ -402,7 +718,7 @@ class Fuzzer:
             try: bucket, detail = self.triage(r, k, sev, bad, outs, fl)
             except Exception as e: bucket, detail = "TRIAGE-ERROR", f"{type(e).__name__}: {e}"; self.save_raw(bucket, r, {"kernel": k, "error": detail})
             self.triage_s += time.time() - t
-            self.row(idx, k, "hit", bucket, max(map(len, bad.values())), " ".join(cname(c) for c in bad), detail)
+            self.row(idx, k, "known" if bucket.startswith("known-") else "hit", bucket, max(map(len, bad.values())), " ".join(cname(c) for c in bad), detail)
         self.row(idx, "", "module", bad=hits, detail=f"kernels={nk} fused={fmad} undefined={undef}")
 
     # ---- triage
@@ -410,29 +726,40 @@ class Fuzzer:
         P = self.P; cases = r["cases"]; body = r["bodies"][k]; ref_cfg = self.cfgs[0]
         cfg = min(bad, key=lambda c: (c[0] != P["new"], not c[2], -c[1]))        # prefer the newest release's default build
         configs = [ref_cfg, cfg] + ([(cfg[0], cfg[1], 0)] if cfg[2] else [])
-        s0, bad0, outs0, fl0, src0, ptx0 = self.evaluate(body, cases, configs)
-        info = {"seed": self.a.seed, "module": r["idx"], "kernel": k, "severity": sev, "wrong_builds": {cname(c): len(d) for c, d in bad.items()},
+        who = {c[0] for c in bad if c[1] > 0}
+        other = next((c for c in sorted(bad, key=lambda c: (c[2], -c[1])) if c[0] != cfg[0] and c[1] > 0), None)   # a second release that is wrong too
+        if other: configs.append(other)
+        nvf = r["flags"]; s0, bad0, outs0, fl0, src0, ptx0 = self.evaluate(body, cases, configs, nvf)
+        info = {"nvcc_flags": " ".join(nvf), "seed": self.a.seed, "module": r["idx"], "kernel": k, "severity": sev, "wrong_builds": {cname(c): len(d) for c, d in bad.items()},
                 "nvcc": P["nvcc_version"], "gpu": P["gpu"], "reproduces_alone": s0 == sev}
+        if s0 is not None and cfg in bad0: sev = s0          # judged on the builds of this triage only
         if s0 != sev:
             # only wrong next to the other kernels of its module: keep the whole module
+            if not self.a.no_known and self.module_approx(r, k, cfg, flags):
+                bucket = "known-approx-fold"; self.save_raw(bucket, r, info); return bucket, "inside its module only; correct when no .approx operand is a constant"
             bucket = f"{sev}-only-inside-module"; self.save_raw(bucket, r, info); return bucket, "does not reproduce as a single kernel"
+        name = None if self.a.no_known else self.known(ptx0, cases, configs, cfg, fl0, who)
+        if name:
+            bucket = f"known-{name}"; self.save_raw(bucket, r, info); return bucket, f"correct when the PTX is rewritten to hide {name}"
         want_reduce = not self.a.no_reduce and (sev == "SEVERE" or self.reduced_special < REDUCE_SPECIAL)
         kmin, tests = body, 0
         if want_reduce:
             if sev != "SEVERE": self.reduced_special += 1
             def interesting(v):
                 self.beat(f"module {r['idx']}")
-                s, b, *_ = self.evaluate(v, cases, configs)
-                return s == sev and cfg in b
+                s, b, *_ = self.evaluate(v, cases, configs, nvf)
+                return s == sev and cfg in b and (other is None or other in b)
             kmin, tests = reduce(body, interesting, self.a.reduce_budget)
-        s1, bad1, outs1, fl1, src1, ptx1 = self.evaluate(kmin, cases, configs)
+        s1, bad1, outs1, fl1, src1, ptx1 = self.evaluate(kmin, cases, configs, nvf)
+        name = None if self.a.no_known or not ptx1 or not s1 else self.known(ptx1, cases, configs, cfg, fl1, {c[0] for c in bad1 if c[1] > 0})
+        if name:        # reduction slid onto a known bug
+            bucket = f"known-{name}"; self.save_raw(bucket, r, info); return bucket, f"after reduction: correct when the PTX is rewritten to hide {name}"
         info["reduce_tests"] = tests
-        who = {c[0] for c in bad if c[1] > 0}
         where = "O0-of-older-release" if not who else "both-releases" if len(who) > 1 else "newest" if P["new"] in who else "older"
         if who and all(c[2] for c in bad if c[1] > 0): where += "-default-build-only"
         bucket = (f"{sev}-{where}-{signature(kmin)}" if want_reduce else f"{sev}-unreduced-{where}")[:110]
         self.save(bucket, r, k, info, kmin, src1, ptx1, cfg, bad1.get(cfg, []), outs1, fl1, cases)
-        return bucket, f"primary={cname(cfg)} reduce_tests={tests}"
+        return bucket, f"primary={cname(cfg)} reduce_tests={tests}" + (f" nvcc={' '.join(nvf)}" if nvf else "")
 
     def save_raw(self, bucket, r, info):
         d = os.path.join(self.out, "findings", re.sub(r"[^\w.+-]", "_", bucket), "examples"); os.makedirs(d, exist_ok=True)
@@ -451,24 +778,32 @@ class Fuzzer:
         ref = outs[self.cfgs[0]]; ordinary = [t for t in badcases if not flags[t]]; t = (ordinary or badcases)[0]
         h = lambda ws: ", ".join(f"0x{w:08x}" for w in ws)
         body = G.body_text(0, kmin).replace("DEV void", "__device__ void", 1)
-        prelude = G.PRELUDE.split("#else")[0].replace("#ifdef __CUDACC__\n", "")
-        open(os.path.join(d, "repro.cu"), "w").write(STANDALONE % {"seed": self.a.seed, "idx": r["idx"], "k": k, "wrong": cname(cfg), "prelude": prelude,
+        prelude = re.sub(r"#ifdef __CUDACC__\n(.*?)#else\n.*?#endif\n", r"\1", G.PRELUDE, flags=re.S)
+        # the same flags the module was built with: nvcc_ptx targets the GPU unless the front end names an -arch
+        fl = list(r["flags"]); own = [x for x in fl if x.startswith("-arch=")]; arch = own[-1][6:] if own else self.P["gpu"]
+        if fl[:1] == ["clang"]:
+            cc = [self.P["clang"], "-x", "cuda", f"--cuda-path={self.P['cuda']}", f"--cuda-gpu-arch={arch}", *fl[1:]]; o0 = ["-Xcuda-ptxas", "-O0"]
+            link = [f"-L{self.P['cuda']}/lib64", "-lcudart", "-lstdc++", "-lm"]
+        else:
+            cc = [self.P["nvcc"], f"-arch={arch}", *[x for x in fl if x not in own]]; o0 = ["-Xptxas", "-O0"]; link = []
+        show = lambda c: " ".join([os.path.basename(c[0])] + c[1:])
+        open(os.path.join(d, "repro.cu"), "w").write(STANDALONE % {"cc": show(cc + link), "cc0": show(cc + o0 + link), "seed": self.a.seed, "idx": r["idx"], "k": k, "wrong": cname(cfg), "prelude": prelude,
                                                                    "body": body, "in": h(cases[t]), "want": h(ref[t])})
         open(os.path.join(d, "kernel.ptx"), "w").write(ptx or "")
-        lines = [f"bucket: {bucket}", f"found: seed {self.a.seed} module {r['idx']} kernel {k}; nvcc {self.P['nvcc_version']}, GPU {self.P['gpu']}", "",
+        lines = [f"bucket: {bucket}", f"found: seed {self.a.seed} module {r['idx']} kernel {k}; {fe_name(r['flags'])}, GPU {self.P['gpu']}", "",
                  f"{cname(cfg)}: {len(badcases)} of {len(cases)} inputs differ from {cname(self.cfgs[0])}; {len(ordinary)} of them ran on ordinary numbers only", ""]
         for u in (ordinary or badcases)[:8]:
             lines += [f"in   [{h(cases[u])}]{'' if not flags[u] else '   (this run met a NaN, infinity, subnormal or -0.0)'}", f"want [{h(ref[u])}]", f"got  [{h(outs[cfg][u])}]", ""]
         # the standalone program goes through the installed nvcc and its own ptxas
         st = {}
-        for name, extra in (("default", []), ("-Xptxas -O0", ["-Xptxas", "-O0"])):
+        for name, extra in (("default", []), ("-Xptxas -O0", o0)):
             exe = os.path.join(self.tmp, "repro")
-            b = subprocess.run([self.P["nvcc"], "-w", *extra, os.path.join(d, "repro.cu"), "-o", exe], capture_output=True, text=True)
+            b = subprocess.run([cc[0], "-w", *cc[1:], *extra, os.path.join(d, "repro.cu"), "-o", exe, *link], capture_output=True, text=True)
             if b.returncode: st[name] = "did not build"; continue
             try: st[name] = (subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout.strip().splitlines() or ["no output"])[-1]
             except Exception as e: st[name] = type(e).__name__
-        lines += [f"repro.cu with nvcc {self.P['nvcc_version']}: default flags -> {st['default']};  -Xptxas -O0 -> {st['-Xptxas -O0']}",
-                  "(FAIL at the default flags and PASS at -O0 is a self-contained reproducer. Anything else: assemble kernel.ptx with the ptxas named above.)"]
+        lines += [f"repro.cu with {show(cc)}: -> {st['default']};  with ptxas -O0 -> {st['-Xptxas -O0']}",
+                  "(FAIL and PASS at -O0 is a self-contained reproducer. Anything else: assemble kernel.ptx with the ptxas named above.)"]
         open(os.path.join(d, "table.txt"), "w").write("\n".join(lines) + "\n")
         info["standalone"] = st; json.dump(info, open(os.path.join(d, "info.json"), "w"), indent=1, default=str)
         try:
@@ -484,6 +819,7 @@ class Fuzzer:
         v = collections.Counter(r["verdict"] for r in rows); el = time.time() - self.t0; first = {}
         for r in rows:
             if r["verdict"] == "hit" and r["bucket"] not in first: first[r["bucket"]] = r
+        kn = collections.Counter(r["bucket"][6:] for r in rows if r["verdict"] == "known")
         fm = sum(int(m[1]) for r in rows if r["verdict"] == "module" for m in [re.search(r"fused=(\d+)", r["detail"])] if m)
         P = self.P
         L = ["# cxxfuzz status", "", f"Updated {time.strftime('%Y-%m-%d %H:%M:%S')}.", "",
@@ -493,6 +829,7 @@ class Fuzzer:
              f"- runs on ordinary numbers only (sampled): {100 * self.ord_seen[0] / max(self.ord_seen[1], 1):.0f}%",
              f"- kernels where ptxas may fuse a multiply-add, so only the strict builds are judged: {100 * self.fus_seen[0] / max(self.fus_seen[1], 1):.0f}%",
              f"- other rows: nvcc-timeout {v['nvcc-timeout']} (sources in findings/NVCC-TIMEOUT), gen-error {v['gen-error']}, nobuild {v['nobuild']}, ptxas-failed {v['ptxas-failed']}, gpu-fault {v['gpu-fault']}, nan-payload {v['payload']}, kernels whose default build differs where fusing is possible {fm}", "",
+             "- hits explained by a bug already in this repository, not listed below: " + (", ".join(f"{k} {n}" for k, n in sorted(kn.items())) or "none"), "",
              "| bucket | hits | first hit (module, kernel) |", "|---|---|---|"]
         for k, n in sorted(b.items(), key=lambda x: (not x[0].startswith("SEVERE"), -x[1])): L.append(f"| {k} | {n} | {first[k]['module']}, {first[k]['kernel']} |")
         L += ["", "SEVERE: wrong on an input whose whole run was ordinary numbers. Look at these first.",
@@ -534,6 +871,13 @@ def selfcheck(a):
     fl = host_flags(G.module([clean]), cases, 1, f.tmp)
     print(f"host: {fl[0].count(0)} of {len(cases)} runs ordinary (the NaN case must not be: {'ok' if fl[0][63] else 'WRONG'})")
     ok = ok and sev2 is None and fl[0][63] == 1 and fl[0].count(0) > 32
+    # the known-bug filter: each bug is named, a variant that is a different expression is not
+    tests = [("mul-or", [("s", "u0 = ((u0 | 3u) * (u1 | 3u)) | 3u;")]), ("cvt-round-trip", [("s", "u0 = (unsigned)(float)(unsigned)ceilf(CK(fabsf(f0)));")]), (None, body)]
+    for want, b in tests:
+        cfgs = [f.cfgs[0], f.cfgs[1], (f.cfgs[1][0], f.cfgs[1][1], 0)]
+        s3, bad3, o3, fl3, src3, ptx3 = f.evaluate(b, cases, cfgs)
+        got = f.known(ptx3, cases, cfgs, cfgs[1], fl3) if s3 else "no difference"
+        print(f"known-bug filter: {want}: {'ok' if got == want else 'WRONG, got ' + str(got)}"); ok = ok and got == want
     print("selfcheck", "passed" if ok else "FAILED"); return 0 if ok else 1
 
 
@@ -543,8 +887,10 @@ def main():
     ap.add_argument("--out", default=os.path.join(HERE, "runs", "default")); ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--kernels", type=int, default=16, help="kernels per module"); ap.add_argument("--cases", type=int, default=256, help="inputs per kernel")
     ap.add_argument("--specials", type=float, default=0.0, help="chance that a float input is a NaN, infinity, subnormal or -0.0")
+    ap.add_argument("--profile", choices=sorted(G.PROFILES), help="a preset of weights: bits = integer expressions with known bits")
     ap.add_argument("--weights", help='JSON overriding cxxgen.WEIGHTS, e.g. \'{"transc": 4, "for": 8}\''); ap.add_argument("--nvcc-flags", default="", help='extra nvcc flags, e.g. "--use_fast_math"')
-    ap.add_argument("--count", type=int, default=0, help="run exactly this many modules"); ap.add_argument("--no-reduce", action="store_true"); ap.add_argument("--reduce-budget", type=int, default=250)
+    ap.add_argument("--frontends", choices=["mix", "default"], default="mix", help="mix: each module is compiled with one of several nvcc targets and front-end optimisation levels")
+    ap.add_argument("--count", type=int, default=0, help="run exactly this many modules"); ap.add_argument("--no-reduce", action="store_true"); ap.add_argument("--no-known", action="store_true", help="do not set aside hits that a known bug explains"); ap.add_argument("--reduce-budget", type=int, default=250)
     ap.add_argument("--selfcheck", action="store_true"); ap.add_argument("--platform", action="store_true"); ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(); a.out = os.path.abspath(a.out)
     P = platform()
