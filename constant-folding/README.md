@@ -21,6 +21,11 @@ sign and order variants, and I do not know the rule.
 
 `tools/run-all.sh constant-folding` prints the tables in [results.txt](results.txt).
 
+A single `sub.rn.f32` is enough when the exact result is halfway between two floats:
+`fold-tie.ptx` is 1e8 - 100, stored as 4cbebc13 where round-to-even gives 4cbebc14. It is
+wrong in 12.8.93, 12.9.86, 13.5.37 and 13.5.79 and correct in 13.0.88 to 13.4.92.
+[fold-tie.cu](fold-tie.cu) shows it from C++ at default flags with `rintf(4295903232.0f) - 32000.0f`.
+
 ## C++
 
 nvcc folds ordinary constant arithmetic itself, so ptxas never sees it. These two get through.

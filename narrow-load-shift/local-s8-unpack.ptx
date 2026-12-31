@@ -1,0 +1,25 @@
+.version 8.7
+.target sm_120
+.address_size 64
+// words: in=2 out=1
+// values: ints
+.visible .entry k(.param .u64 in, .param .u64 out)
+{
+	.local .align 16 .b8 depot[16];
+	.reg .b64 %SPL;
+	.reg .pred %p<4>;
+	.reg .b16 %rs<4>;
+	.reg .b32 %r<30>;
+	.reg .b64 %rd<8>;
+	mov.b64 %SPL, depot;
+	ld.param.u64 %rd1, [in];
+	ld.param.u64 %rd2, [out];
+	ld.global.u32 %r1, [%rd1];
+	ld.global.u32 %r4, [%rd1+4];
+	st.local.b32 [%SPL], %r4;
+	ld.local.s8 %r22, [%SPL];
+	mov.b32 {_, %rs2}, %r22;
+	cvt.s32.s16 %r9, %rs2;
+	st.global.u32 [%rd2], %r9;
+	ret;
+}

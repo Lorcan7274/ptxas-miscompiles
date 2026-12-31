@@ -9,6 +9,7 @@ Tested on an RTX Spark N1X (sm_121) and an RTX 4070 Laptop (sm_89) with ptxas 12
 | folder | what goes wrong | C++ (default nvcc flags unless noted) | releases |
 |---|---|---|---|
 | [same-address-product](same-address-product/) | Two float reads of one address with a store between them are taken to be equal, so their product is treated as a square | `x = p[t]; q[t] = v; y = p[t];` with `p == q`: `x * y < 0` is always false and `fabsf(x * y)` can be negative | 12.8.93 to 13.5.79, older not run |
+| [narrow-load-shift](narrow-load-shift/) | The high bits of a value loaded from a byte or short come back as the loaded value. Used as an array index, it can crash the kernel | `v = c ? x[t] : (unsigned)bytes[t]; (float)(v >> 16)` gives 5 for a byte 5, should be 0 | 12.8.93 to 13.5.79, older not run |
 | [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
 | [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
 | [copysign](copysign/) | A select and a branch on `copysign.f32(...) == 0` read registers that nothing wrote. Close variants make ptxas crash | `z = __float_as_int(copysignf(x, y)) == 0`, used in a select and an `if`, takes the wrong arm | 12.2.91 to 13.5.79 |
@@ -16,6 +17,7 @@ Tested on an RTX Spark N1X (sm_121) and an RTX 4070 Laptop (sm_89) with ptxas 12
 | [flush-to-zero](flush-to-zero/) | A `.ftz` compare is emitted without the flag, in at least three ways | with `--ftz=true` or `--use_fast_math`, a division guard returns NaN | all 16; one way only from 12.5.82 |
 | [nan-compare](nan-compare/) | An ordered compare is folded to true for NaN | `w = x*x; if (!(w >= 0.0f)) w = 0.0f;` lets NaN through | all 16 |
 | [clamp](clamp/) | `max(min(x, 1), 0)` becomes a saturating add | `fmaxf(fminf(NaN, 1.0f), 0.0f)` gives 0, should be 1 | all 16 |
+| [signed-convert](signed-convert/) | An unsigned integer to float conversion is done as signed | Clang only: `(float)(unsigned)(int)(signed char)(x >> 8)` gives -128 for the byte 0x80, should be 4294967296 | 12.3.107 to 13.5.79 |
 | [constant-folding](constant-folding/) | Two constant expressions are folded to the wrong value | `__fsub_rn(__fadd_rn(16777218.0f, 1.0f), 1.0f)` gives 16777219, should be 16777220. With `--ftz=true`, `1.4e-45f * inf` gives inf, should be NaN | all 16; the first one is correct in 13.0.88 to 13.4.92 |
 | [overwritten-register](overwritten-register/) | An `and` or `xor` on the sign bit is folded into a later float instruction and reads its register after it was overwritten. sqrt(1.0) comes out as 0.5 | none found in six tries | 13.1.115 to 13.5.79 |
 | [ptx-only](ptx-only/) | Eleven PTX kernels I have not found C++ for. One rounds a conversion the wrong way, two are wrong at -O0 too | none found for the rounding one in nine tries; not tried for the rest | see the folder |
