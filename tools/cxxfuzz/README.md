@@ -35,7 +35,8 @@ A module holds 16 kernels. nvcc turns it into PTX once. That one PTX file is ass
 | default | newest and older ptxas, `-O3` (what nvcc and the driver run) |
 | strict | newest and older ptxas, `-O3 -fmad=false`; older ptxas `-O0 -fmad=false` |
 
-Every build gets the same PTX, so C++ rules and nvcc's own optimizer play no part: the
+Every build gets the same PTX (ptxas before 13.1 rejects `.volatile` on local memory, so there it
+is removed), so C++ rules and nvcc's own optimizer play no part: the
 question is only whether ptxas kept the meaning of the PTX. The one freedom ptxas has is
 to fuse a multiply and an add into an FMA in a default build. So a kernel is a hit when
 
@@ -74,7 +75,7 @@ closer to what other front ends produce. The flags of a finding are in its `tabl
 
 A hit is assembled again from PTX rewritten to hide one known bug (`KNOWN` in
 `cxxfuzz.py`: mul-or and its other forms, cvt-round-trip, the compare of `-abs(x)`, the
-unpacked high half in a loop). If the
+unpacked high half in a loop, byte-after-select and others). If the
 difference is gone, the hit is counted under that bug in `STATUS.md` and not listed. The
 multiply rules are a regression in 13.4.59, so they never explain a hit that an older
 release shows too. One rule is not a bug: ptxas computes `.approx` instructions on constants at compile
@@ -137,6 +138,8 @@ comparison stays valid because all builds still share one PTX file. `--kernels` 
   long expression in it.
 - The host check uses the host's libm, which can differ from the GPU's math functions in
   the last bit. A run close to an overflow can therefore be classed on the wrong side.
+- A module that a release cannot assemble is not compared with it. `STATUS.md` counts these as
+  `not-compared`.
 - A generated source now and then makes nvcc itself hang. It is killed after 45 seconds and
   the source is kept in `findings/NVCC-TIMEOUT`.
 - Only what was run here: sm_121 with nvcc 13.4.92 and ptxas 13.5.79 and 12.9.86.

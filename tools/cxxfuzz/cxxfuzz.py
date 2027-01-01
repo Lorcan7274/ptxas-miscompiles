@@ -130,6 +130,9 @@ def assemble(ptx, cfg, tmp, timeout=60):
         if r.returncode == 0: return "ok", open(out, "rb").read()
         if r.returncode < 0: return f"CRASH({-r.returncode})", None
         if "version" not in (r.stdout + r.stderr).lower(): break
+    # releases before 13.1 reject volatile on local memory. Only this thread sees that memory, so dropping it keeps the meaning.
+    if "'.volatile' cannot be applied to '.local'" in r.stdout + r.stderr and ".volatile.local." in ptx:
+        return assemble(ptx.replace(".volatile.local.", ".local."), cfg, tmp, timeout)
     return "n/a: " + ((r.stdout + r.stderr).strip().splitlines() or [""])[0][:160], None
 
 
@@ -341,12 +344,12 @@ def _rewrite(ptx, rule):
     """Apply rule(op, args, defs, indent, n) -> replacement lines or None to every instruction of every kernel."""
     out = []; n = 0
     for part in re.split(r"(?m)^(?=\.(?:visible |weak )?\.?(?:entry|func)\b)", ptx):
-        lines = part.split("\n"); defs = {}; ins = []
+        lines = part.split("\n"); defs = {}; ins = []; src = {}
         for l in lines:
             m = INS.match(l)
             if m:
                 a = [x.strip().strip("{} ") for x in m[3].split(",")]; nd = m[3].count(",", 0, m[3].find("}")) + 1 if m[3].lstrip().startswith("{") else 1
-                for x in a[:nd]: defs.setdefault(x, []).append(m[2])
+                for x in a[:nd]: defs.setdefault(x, []).append(m[2]); src.setdefault(x, []).append((m[2], a[nd:]))
                 ins += [(m[2], [x] + a[nd:]) for x in a[:nd]]
         # registers that hold a product, or something computed from one without another multiply
         prod = {a[0] for op, a in ins if op.startswith(("mul.lo", "mad.lo", "mul.wide"))}; grew = True
@@ -354,7 +357,7 @@ def _rewrite(ptx, rule):
             grew = False
             for op, a in ins:
                 if op.split(".")[0] in ("shl", "shr", "add", "sub", "mov", "xor", "or", "and", "not", "neg", "cvt") and a[0] not in prod and any(x in prod for x in a[1:]): prod.add(a[0]); grew = True
-        defs["products"] = prod
+        defs["products"] = prod; defs["sources"] = src
         res = []
         for l in lines:
             m = INS.match(l); new = None
@@ -505,13 +508,30 @@ def _hide_shl32_or(op, a, defs, ind, n):
 
 
 def _hide_call_square(op, a, defs, ind, n):
-    # call-twice-product: the product of two loaded floats (two call results, or two loads of one address with a store between)
-    # is treated as a square (never negative) in a default build. A multiply with a rounding mode is not.
-    # Clang keeps the first value in a register (stored, another store, then loaded again), so one operand loaded from local memory is enough.
+    # call-twice-product (same-address-product/ in this repository): two values computed the same way are taken to be equal, so their
+    # product is treated as a square (never negative) in a default build. A multiply with a rounding mode is not.
     if op not in ("mul.f32", "mul.f64") or len(a) != 3 or a[1] == a[2]: return None
+    src = defs["sources"]
+    def origin(x):                                       # through moves between float and integer registers
+        for _ in range(4):
+            d = src.get(x, [])
+            if len(d) != 1 or not d[0][0].startswith("mov.") or len(d[0][1]) != 1 or d[0][1][0] not in src: break
+            x = d[0][1][0]
+        return x
+    x, y = origin(a[1]), origin(a[2])
     ld = lambda x, pre: bool(defs.get(x)) and all(d.startswith(pre) for d in defs[x])
-    if not (ld(a[1], "ld.") and ld(a[2], "ld.")) and not (ld(a[1], "ld.local") or ld(a[2], "ld.local")): return None
+    loads = ld(x, "ld.") and ld(y, "ld.")                # two call results, or two loads of one address with a store between
+    one = ld(x, "ld.local") or ld(y, "ld.local") or ld(x, "ld.volatile.local") or ld(y, "ld.volatile.local")     # Clang keeps the first value in a register
+    # the same instruction twice, with an operand that is assigned again in between
+    again = x != y and len(src.get(x, [])) == 1 and src[x] == src.get(y) and any(len(src.get(z, [])) > 1 for z in src[x][0][1])
+    if not (loads or one or again): return None
     return [f"{ind}mul.rn.{op[4:]} {a[0]}, {a[1]}, {a[2]};"]
+
+
+def _hide_byte_select(op, a, defs, ind, n):
+    # byte-after-select: a byte taken with prmt and tested as a 16-bit value is read after a select has overwritten its register. shr and and are correct.
+    if op != "prmt.b32" or len(a) != 4 or a[2] != "0" or not re.fullmatch(r"0x777[0-3]U?", a[3]): return None
+    return [f"{ind}shr.u32 %kfa{2 * n}, {a[1]}, {8 * int(a[3][5])};", f"{ind}and.b32 {a[0]}, %kfa{2 * n}, 255;"]
 
 
 def _hide_approx(op, a, defs, ind, n):
@@ -554,8 +574,14 @@ BROAD = ("mul-bits", "cvt-round-trip", "const-fold")       # rules that rewrite 
 # (name, rule, first release with the bug or None for all): a regression does not explain a hit that an earlier release shows too
 MUL_SINCE = (13, 4, 59)
 KNOWN = [("mul-or", _hide_mul_or, MUL_SINCE), ("mul-and", _hide_mul_and, MUL_SINCE), ("mul-bits", _hide_mul_bits, MUL_SINCE),
-         ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None), ("abs16-zext", _hide_abs16, None), ("bfe-s8-unsigned", _hide_bfe_s8, None),
+         ("cvt-round-trip", _hide_cvt_round_trip, None), ("neg-abs-compare", _hide_neg_abs, None), ("unpack-hi-loop", _hide_unpack, None), ("narrow-load-unpack", _hide_unpack16, None), ("call-twice-product", _hide_call_square, None), ("shl32-or", _hide_shl32_or, None), ("abs16-zext", _hide_abs16, None), ("bfe-s8-unsigned", _hide_bfe_s8, None), ("byte-after-select", _hide_byte_select, None),
          ("approx-fold", _hide_approx, None), ("const-fold", _hide_const_arg, None)]
+
+
+def known_rules(releases):
+    """(name, rule) of the bugs that can explain a hit in all these releases."""
+    ver = lambda v: tuple(int(x) for x in re.findall(r"\d+", v))
+    return [(n, r) for n, r, since in KNOWN if not (since and any(ver(v) < since for v in releases))]
 
 
 def drop_undefined(bad, flags):
@@ -703,8 +729,7 @@ class Fuzzer:
 
     def known(self, ptx, cases, configs, cfg, flags, releases=()):
         """Name of the known bug that explains this single-kernel hit, or None. releases: every release with a wrong optimised build."""
-        ver = lambda v: tuple(int(x) for x in re.findall(r"\d+", v))
-        ok = [(n_, r_) for n_, r_, since in KNOWN if not (since and any(ver(v) < since for v in releases))]
+        ok = known_rules(releases)
         # last: two known bugs in one kernel. Only the rules that rewrite one exact pattern, so a new bug is not hidden with them.
         narrow = [(n_, r_) for n_, r_ in ok if n_ not in BROAD and _rewrite(ptx, r_) != ptx]
         if len(narrow) > 1:
@@ -743,6 +768,8 @@ class Fuzzer:
         if broken:
             self.save_raw("PTXAS-" + ("CRASH" if any("CRASH" in s for s in broken.values()) else "TIMEOUT"), r, {"status": {cname(c): s for c, s in broken.items()}})
             self.row(idx, "", "ptxas-failed", "PTXAS", wrong=" ".join(cname(c) for c in broken), detail=str(sorted(set(broken.values()))))
+        skipped = {c: s for c, s in b["status"].items() if s.startswith("n/a")}
+        if skipped: self.row(idx, "", "not-compared", wrong=" ".join(cname(c) for c in skipped), detail=str(sorted(set(skipped.values()))))
         if self.cfgs[0] not in b["cubins"]: return self.row(idx, "", "nobuild", detail=str(b["status"].get(self.cfgs[0])))
         res = self.run_all(b, nk, cases); self.modules += 1; self.kernels += nk; flags = None; hits = 0; fmad = 0; undef = 0; fus = fusable(b["ptx"]); unset = reads_undefined(b["ptx"]); apx = approx(b["ptx"]); self.fus_seen[0] += sum(fus.values()); self.fus_seen[1] += nk
         if idx % 20 == 0:                      # sample: how many runs are ordinary
@@ -782,9 +809,11 @@ class Fuzzer:
         if s0 is not None and cfg in bad0: sev = s0          # judged on the builds of this triage only
         if s0 != sev:
             # only wrong next to the other kernels of its module: keep the whole module
-            for name, rule, why in (() if self.a.no_known else (("approx-fold", _hide_approx, "no .approx operand is a constant"), ("const-fold", _hide_const_arg, "no float argument of a call is a constant"))):
+            rules = [] if self.a.no_known else known_rules(who)
+            for name, rule in sorted(rules, key=lambda x: x[0] not in ("approx-fold", "const-fold")):
+                if name in BROAD and name != "const-fold": continue
                 if self.module_known(r, k, cfg, flags, rule):
-                    bucket = "known-" + name; self.save_raw(bucket, r, info); return bucket, f"inside its module only; correct when {why}"
+                    bucket = "known-" + name; self.save_raw(bucket, r, info); return bucket, f"inside its module only; correct when the module is rewritten to hide {name}"
             bucket = f"{sev}-only-inside-module"; self.save_raw(bucket, r, info); return bucket, "does not reproduce as a single kernel"
         name = None if self.a.no_known else self.known(ptx0, cases, configs, cfg, fl0, who)
         if name:
@@ -876,7 +905,7 @@ class Fuzzer:
              f"- this session: {self.kernels} kernels x {self.a.cases} inputs in {el / 60:.1f} min = {self.kernels / max(el, 1) * 60:.0f} kernels per minute ({self.triage_s / max(el, 1) * 100:.0f}% of the time in triage)",
              f"- runs on ordinary numbers only (sampled): {100 * self.ord_seen[0] / max(self.ord_seen[1], 1):.0f}%",
              f"- kernels where ptxas may fuse a multiply-add, so only the strict builds are judged: {100 * self.fus_seen[0] / max(self.fus_seen[1], 1):.0f}%",
-             f"- other rows: nvcc-timeout {v['nvcc-timeout']} (sources in findings/NVCC-TIMEOUT), gen-error {v['gen-error']}, nobuild {v['nobuild']}, ptxas-failed {v['ptxas-failed']}, gpu-fault {v['gpu-fault']}, nan-payload {v['payload']}, kernels whose default build differs where fusing is possible {fm}", "",
+             f"- other rows: nvcc-timeout {v['nvcc-timeout']} (sources in findings/NVCC-TIMEOUT), gen-error {v['gen-error']}, nobuild {v['nobuild']}, ptxas-failed {v['ptxas-failed']}, not-compared {v['not-compared']} (a release could not assemble the module), gpu-fault {v['gpu-fault']}, nan-payload {v['payload']}, kernels whose default build differs where fusing is possible {fm}", "",
              "- hits explained by a bug already in this repository, not listed below: " + (", ".join(f"{k} {n}" for k, n in sorted(kn.items())) or "none"), "",
              "| bucket | hits | first hit (module, kernel) |", "|---|---|---|"]
         for k, n in sorted(b.items(), key=lambda x: (not x[0].startswith("SEVERE"), -x[1])): L.append(f"| {k} | {n} | {first[k]['module']}, {first[k]['kernel']} |")

@@ -32,6 +32,9 @@ SOURCE = [
     ("call-twice-product, call form", "if (f2 * f0 < 0.0f) f3 = 7.0f;", O0, "known:call-twice-product"),
     ("call-twice-product, negative constant", "u0 = (f3 * f1 > -0.75f) ? 1u : 2u;", ["-Xcicc", "-O1"], "known:call-twice-product"),
     ("call-twice-product, load form", "float fa[4] = {f0, f1, f2, f3}; float x = fa[u0 & 3u]; fa[u1 & 3u] = f2; float y = fa[u0 & 3u]; u0 = (x * y < 0.0f) ? 1u : 2u;", [], "known:call-twice-product"),
+    ("call-twice-product, volatile load", "float fa[4] = {f0, f1, f2, f3}; volatile float* fv = fa; float x = fv[0]; fv[0] = 1e6f; float y = fv[0]; f2 = CK(fabsf(CK(x * y)));", ["-arch=sm_89"], "known:call-twice-product"),
+    ("call-twice-product, operand assigned again", f"float fa[4] = {{f0, f1, f2, f3}}; {MEM} for (int k = 1; k <= 4; k <<= 1) {{ if ((int)ms[k & 15] < i1) break; float x = fa[u1 & 3u]; fa[u1 & 3u] = CK(fmaxf(f0, -1.0f)); float y = fa[u1 & 3u]; f0 = (CK(x * y) < -0.75f) ? f2 : f3; }}", [], "known:call-twice-product"),
+    ("byte-after-select", 'unsigned ut5 = ((8u << 29) | (8u >> 3)); int c6 = 0; do { i0 = ((0u == byteof(hi16(u0), ((((unsigned)((unsigned long long)(255u) >> 32) | 16u) * hu2(ut5, 0xffffffffu)) ^ 16u))) ? ((int)((unsigned)((int)((unsigned)(i0) + (unsigned)(i1))) - (unsigned)((int)((unsigned)(i1) + (unsigned)(7)))) % (((int)((unsigned)(hi16s(i0)) - (unsigned)((i1 / ((i1 & 255) + 1)))) & 255) + 1)) : (int)((unsigned)(hi1((i0 | i0))) << (((int)(((((u0 << 2) / 7u)) >= 16u ? u0 : (u1 * 4u + 256u))) | i1) & 31))); } while (++c6 < 4 && (u1 > 255u)); u0 = (u1 & u1);', [], "known:byte-after-select"),
     ("two known bugs in one kernel", "u0 = ((u0 | 3u) * (u1 | 3u)) | 3u; if (f2 * f0 < 0.0f) f3 = 7.0f;", O0, "known:mul-or+call-twice-product"),
     # false alarms the oracle once raised
     ("approx fold of a constant", "f3 = CK(tanhf(CK((float)(-1))));", O0, "known:approx-fold"),
@@ -57,6 +60,8 @@ def entry(name, body, regs=".reg .b32 %r<9>; .reg .b64 %rd<9>; .reg .f32 %f<9>; 
 
 # (name, function, PTX, expected value)
 STATIC = [
+    ("volatile local memory assembles for every release", lambda p: [F.assemble(p, c, tempfile.mkdtemp(prefix="cxxfuzz-t-"))[0] for c in F.platform()["configs"] if c[1] == 3 and not c[2]],
+     HEAD + entry("k0", [".local .align 4 .b8 buf[4];", "mov.u32 %r1, 5;", "st.volatile.local.u32 [buf], %r1;", "ld.volatile.local.u32 %r2, [buf];"]), ["ok"] * sum(c[1] == 3 and not c[2] for c in F.platform()["configs"])),
     ("unset register is seen", lambda p: sorted(F.reads_undefined(p)), HEAD + entry("k0", ["add.s32 %r2, %r1, 1;"]), [0]),
     ("set register is not flagged", lambda p: sorted(F.reads_undefined(p)), HEAD + entry("k0", ["mov.u32 %r1, 5;", "add.s32 %r2, %r1, 1;"]), []),
     ("brace destinations count as writes", lambda p: sorted(F.reads_undefined(p)),
