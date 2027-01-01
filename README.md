@@ -10,6 +10,7 @@ Tested on an RTX Spark N1X (sm_121) and an RTX 4070 Laptop (sm_89) with ptxas 12
 |---|---|---|---|
 | [same-address-product](same-address-product/) | Two float reads of one address with a store between them are taken to be equal, so their product is treated as a square | `x = p[t]; q[t] = v; y = p[t];` with `p == q`: `x * y < 0` is always false and `fabsf(x * y)` can be negative | 12.8.93 to 13.5.79, older not run |
 | [narrow-load-shift](narrow-load-shift/) | The high bits of a value loaded from a byte or short come back as the loaded value. Used as an array index, it can crash the kernel | `v = c ? x[t] : (unsigned)bytes[t]; (float)(v >> 16)` gives 5 for a byte 5, should be 0 | 12.8.93 to 13.5.79, older not run |
+| [byte-after-select](byte-after-select/) | A byte of a value is read after a select has overwritten its register, so a branch on it goes the wrong way | with `-arch=sm_100` or newer: `v = word ? word : fallback`, then a `switch` on byte 2 of `word` in a loop takes the wrong case | 12.8.93 to 13.5.79, older not run |
 | [mul-or](mul-or/) | `(a * b) \| 3` is one too large when `a` and `b` both end in the bits 11 | `((x \| 3) * (y \| 3)) \| 3` gives 12 for x = y = 0, should be 11. Wrong for every input | 13.4.59 to 13.5.79 |
 | [cvt-round-trip](cvt-round-trip/) | An unsigned to float to unsigned round trip after `ceil` or `rint` drops the rounding | `(unsigned)(float)(unsigned)ceilf(0.25f)` gives 0, should be 1 | all 16 |
 | [copysign](copysign/) | A select and a branch on `copysign.f32(...) == 0` read registers that nothing wrote. Close variants make ptxas crash | `z = __float_as_int(copysignf(x, y)) == 0`, used in a select and an `if`, takes the wrong arm | 12.2.91 to 13.5.79 |
@@ -48,8 +49,8 @@ release, `--arch` sets the target, `--sass 13.5.79:3` prints the SASS.
 - `tools/run-all.sh FOLDER` runs every file in a folder. Its output is that folder's
   `results.txt`.
 - [tools/ptxfuzz](tools/ptxfuzz/) is the fuzzer behind `ptx-only/` and
-  `overwritten-register/`, and [tools/cxxfuzz](tools/cxxfuzz/) the one behind `mul-or/` and
-  `cvt-round-trip/`. Each has its own README.
+  `overwritten-register/`, and [tools/cxxfuzz](tools/cxxfuzz/) the one behind `mul-or/`,
+  `cvt-round-trip/` and `byte-after-select/`. Each has its own README.
 - `tools/sasscheck.py` reports SASS that reads a register nothing wrote.
 
 `sign-of-zero` and `flush-to-zero` were written first and have their own scripts and a
